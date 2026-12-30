@@ -1,0 +1,7 @@
+{
+ "found": true,
+ "name": "minimal",
+ "kernel": "7.3.11-300.gb16.fc45.aarch64",
+ "size_bytes": 1900000000,
+ "fedora": "45"
+}

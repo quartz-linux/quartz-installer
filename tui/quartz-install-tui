@@ -1,0 +1,12 @@
+#!/bin/sh
+# what installer/image/build.sh looks for: it copies this directory onto the
+# install media and links /usr/bin/quartz-install-tui to this file.
+set -eu
+
+here=$(dirname "$(readlink -f "$0")")
+bin=$here/dist/quartz-tui-$(uname -m)
+if [ ! -x "$bin" ]; then
+	echo "quartz-install-tui: $bin is missing, build it with build-aarch64.sh" >&2
+	exit 1
+fi
+exec "$bin" "$@"

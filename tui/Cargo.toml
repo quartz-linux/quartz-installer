@@ -1,0 +1,23 @@
+[package]
+name = "quartz-tui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["Charlie Hamazato (chardidathing)"]
+
+[dependencies]
+libc = "0.2.192"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha-crypt = "0.6.0"
+
+[dev-dependencies]
+libc = "0.2.192"
+vt100 = "0.18.1"
+
+[profile.release]
+strip = true
+# the binary is copied onto a stick, and nothing in it is hot enough to need speed
+opt-level = "s"
+lto = true

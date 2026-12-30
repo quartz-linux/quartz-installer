@@ -1,0 +1,35 @@
+{
+ "timezones": [
+  "Africa/Johannesburg",
+  "America/Los_Angeles",
+  "America/New_York",
+  "Asia/Tokyo",
+  "Australia/Brisbane",
+  "Australia/Melbourne",
+  "Australia/Perth",
+  "Australia/Sydney",
+  "Europe/Berlin",
+  "Europe/London",
+  "Pacific/Auckland",
+  "UTC"
+ ],
+ "locales": [
+  "C.UTF-8",
+  "de_DE.UTF-8",
+  "en_AU.UTF-8",
+  "en_GB.UTF-8",
+  "en_NZ.UTF-8",
+  "en_US.UTF-8",
+  "fr_FR.UTF-8",
+  "ja_JP.UTF-8"
+ ],
+ "keymaps": [
+  "de",
+  "dvorak",
+  "fr",
+  "gb",
+  "jp",
+  "us",
+  "us-intl"
+ ]
+}

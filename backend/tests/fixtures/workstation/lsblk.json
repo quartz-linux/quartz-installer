@@ -1,0 +1,214 @@
+{
+ "blockdevices": [
+  {
+   "name": "nvme0n1",
+   "path": "/dev/nvme0n1",
+   "type": "disk",
+   "size": 512110190592,
+   "start": null,
+   "model": "Some Other SSD",
+   "tran": "nvme",
+   "rm": false,
+   "pttype": "gpt",
+   "fstype": null,
+   "label": null,
+   "partlabel": null,
+   "mountpoints": [
+    null
+   ],
+   "children": [
+    {
+     "name": "nvme0n1p1",
+     "path": "/dev/nvme0n1p1",
+     "type": "part",
+     "size": 4194304,
+     "start": 2048,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vbmeta_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p2",
+     "path": "/dev/nvme0n1p2",
+     "type": "part",
+     "size": 8388608,
+     "start": 10240,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "init_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p3",
+     "path": "/dev/nvme0n1p3",
+     "type": "part",
+     "size": 33554432,
+     "start": 26624,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vendor_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p4",
+     "path": "/dev/nvme0n1p4",
+     "type": "part",
+     "size": 67108864,
+     "start": 92160,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p5",
+     "path": "/dev/nvme0n1p5",
+     "type": "part",
+     "size": 8388608,
+     "start": 223232,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "dtbo_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p6",
+     "path": "/dev/nvme0n1p6",
+     "type": "part",
+     "size": 4194304,
+     "start": 239616,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "misc",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p7",
+     "path": "/dev/nvme0n1p7",
+     "type": "part",
+     "size": 2147483648,
+     "start": 247808,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "ext4",
+     "label": "boot",
+     "partlabel": "boot",
+     "mountpoints": [
+      "/boot"
+     ]
+    },
+    {
+     "name": "nvme0n1p8",
+     "path": "/dev/nvme0n1p8",
+     "type": "part",
+     "size": 509607936000,
+     "start": 4442112,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "btrfs",
+     "label": "fedora",
+     "partlabel": "root",
+     "mountpoints": [
+      "/",
+      "/home"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "sdb",
+   "path": "/dev/sdb",
+   "type": "disk",
+   "size": 2000398934016,
+   "start": null,
+   "model": "Backup Disk",
+   "tran": "sata",
+   "rm": false,
+   "pttype": "gpt",
+   "fstype": null,
+   "label": null,
+   "partlabel": null,
+   "mountpoints": [
+    null
+   ],
+   "children": [
+    {
+     "name": "sdb1",
+     "path": "/dev/sdb1",
+     "type": "part",
+     "size": 2000397000000,
+     "start": 2048,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "ext4",
+     "label": "backup",
+     "partlabel": "",
+     "mountpoints": [
+      "/mnt/backup"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "sdc",
+   "path": "/dev/sdc",
+   "type": "disk",
+   "size": 16000000000,
+   "start": null,
+   "model": "Blank Stick",
+   "tran": "usb",
+   "rm": true,
+   "pttype": null,
+   "fstype": null,
+   "label": null,
+   "partlabel": null,
+   "mountpoints": [
+    null
+   ],
+   "children": []
+  }
+ ]
+}

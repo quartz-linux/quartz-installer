@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+# stand-in for the real backend, for working on the front end. it follows
+# installer/INTERFACE.md (plus the backup commands) and never touches a disk.
+#
+# QUARTZ_MOCK picks what it pretends, comma separated:
+#   normal            an earlier install on the ssd, firmware from it and a bundle
+#   stock             the stock os is on the ssd, both backup levels fit on the stick
+#   full-too-big      with stock: the full backup doesn't fit
+#   no-store          the stick has no backup store
+#   backups           two backups are already on the stick
+#   no-firmware       no firmware source found
+#   encrypted         the earlier install on the ssd is encrypted, so only the bundle is a source
+#   passphrase-error  validate rejects the passphrase
+#   not-quartz        some other machine
+#   offline           no network
+#   validate-error    validate rejects the hostname
+#   fail              the install fails in "system", after the disk was changed
+#   backup-fail       the backup made during an install fails its check, and so does `verify`
+#   restore-fail      `restore` fails part way
+#   slow              everything takes ten times as long
+# QUARTZ_MOCK_DELAY is the pause between progress lines in seconds (0.12).
+# QUARTZ_MOCK_KEEP is a directory to drop what the front end sent into
+# (answers.json, verify.json, restore.json), so tests can look at it. a
+# passphrase is never kept: stdin.json only says how long it was and whether
+# it's the one in QUARTZ_MOCK_PASSPHRASE.
+# QUARTZ_INSTALL_LOG, if set, gets a log, as the real backend's dry run does.
+
+import json
+import os
+import signal
+import sys
+import time
+
+scenario = set(filter(None, os.environ.get("QUARTZ_MOCK", "normal").split(",")))
+delay = float(os.environ.get("QUARTZ_MOCK_DELAY", "0.12"))
+if "slow" in scenario:
+    delay *= 10
+
+GB = 1000**3
+NVME = "/dev/nvme0n1"
+
+INSTALL_STEPS = [
+    ("check", "Checking"),
+    ("firmware-harvest", "Collecting device firmware"),
+    ("backup", "Backing up the stock system"),
+    ("partition", "Partitioning"),
+    ("format", "Formatting"),
+    ("system", "Copying the system"),
+    ("configure", "Configuring"),
+    ("firmware-install", "Installing device firmware"),
+    ("boot", "Setting up boot"),
+    ("finish", "Finishing"),
+]
+# the first step that writes to the disk
+FIRST_WRITE = ("partition", "partition-table")
+
+EXISTING = [
+    {
+        "id": "20261228-091452-full",
+        "created": "2026-12-28T09:14:52Z",
+        "level": "full",
+        "source_disk_model": "KINGSTON SNV3S500G",
+        "size_bytes": 23 * GB,
+        "verified": True,
+    },
+    {
+        "id": "20261230-140211-required",
+        "created": "2026-12-30T14:02:11Z",
+        "level": "required",
+        "source_disk_model": "KINGSTON SNV3S500G",
+        "size_bytes": int(2.1 * GB),
+        "verified": False,
+    },
+]
+
+log_file = None
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+    if log_file:
+        log_file.write(json.dumps(obj) + "\n")
+        log_file.flush()
+
+
+def keep(name, obj):
+    directory = os.environ.get("QUARTZ_MOCK_KEEP")
+    if directory:
+        with open(os.path.join(directory, name), "w") as f:
+            json.dump(obj, f)
+
+
+def existing():
+    return EXISTING if "backups" in scenario else []
+
+
+def probe():
+    stock = "stock" in scenario
+    disks = [
+        {
+            "path": NVME,
+            "size_bytes": 512110190592,
+            "model": "KINGSTON SNV3S500G",
+            "transport": "nvme",
+            "removable": False,
+            "is_install_media": False,
+            "contents": "stock" if stock else "quartz",
+            "mounted": False,
+            "encrypted": "encrypted" in scenario and not stock,
+        },
+        {
+            "path": "/dev/sda",
+            "size_bytes": 62 * GB,
+            "model": "SanDisk Ultra Fit",
+            "transport": "usb",
+            "removable": True,
+            "is_install_media": True,
+            "contents": "other",
+            "mounted": True,
+            "encrypted": False,
+        },
+        {
+            "path": "/dev/sdb",
+            "size_bytes": 256 * GB,
+            "model": "Kingston DataTraveler Max",
+            "transport": "usb",
+            "removable": True,
+            "is_install_media": False,
+            "contents": "empty",
+            "mounted": False,
+            "encrypted": False,
+        },
+    ]
+    sources = []
+    if "no-firmware" not in scenario:
+        if stock:
+            sources.append(
+                {"id": "stock:" + NVME, "description": "stock system on " + NVME, "complete": True, "missing": []}
+            )
+        elif "encrypted" not in scenario:
+            sources.append(
+                {
+                    "id": "installed:" + NVME,
+                    "description": "the install already on " + NVME,
+                    "complete": True,
+                    "missing": [],
+                }
+            )
+        sources.append(
+            {
+                "id": "bundle:/run/initramfs/live/firmware/quartz-firmware.tar",
+                "description": "bundle quartz-firmware.tar on the install media",
+                "complete": False,
+                "missing": ["cdsp", "video"],
+            }
+        )
+    store = None if "no-store" in scenario else {
+        "path": "/dev/sda8",
+        "free_bytes": 38 * GB,
+        "filesystem": "ext4",
+    }
+    full = (71 if "full-too-big" in scenario else 24) * GB
+    levels = [] if not stock else [
+        {
+            "id": "required",
+            "estimate_bytes": int(2.1 * GB),
+            "fits": store is not None,
+            "description": "The partition table, the boot, firmware and calibration partitions and the "
+            "device firmware files. Enough to boot the stock OS's recovery and reinstall it, "
+            "not a copy of the stock OS itself.",
+        },
+        {
+            "id": "full",
+            "estimate_bytes": full,
+            "fits": store is not None and full <= store["free_bytes"],
+            "description": "Every partition of the disk, compressed. Restoring it puts the laptop back "
+            "exactly as it is now, stock OS and user data included.",
+        },
+    ]
+    other = "not-quartz" in scenario
+    return {
+        "disks": disks,
+        "firmware_sources": sources,
+        "network": {
+            "online": "offline" not in scenario,
+            "interfaces": [{"name": "wlan0", "type": "wifi", "state": "up", "addresses": ["192.168.1.20"]}],
+        },
+        "defaults": {
+            "disk": NVME,
+            "timezone": "Australia/Sydney",
+            "locale": "en_AU.UTF-8",
+            "keymap": "us",
+            "hostname": "quartz",
+        },
+        "machine": {
+            "model": "Lenovo ThinkPad X13s Gen 1" if other else "Google Quartz (HP Googlebook)",
+            "is_quartz": not other,
+        },
+        "payload": {"found": True, "name": "kde", "kernel": "7.3.11-300.quartz9.fc45.aarch64", "size_bytes": 3400000000},
+        "backup": {
+            "disk": NVME if stock else None,
+            "store": store,
+            "levels": levels,
+            "existing": existing(),
+            "privacy": "A backup holds this laptop's serial numbers and keys. It stays on this stick and is sent nowhere.",
+        },
+    }
+
+
+def timezones():
+    try:
+        with open("/usr/share/zoneinfo/tzdata.zi") as f:
+            names = {line.split()[1] for line in f if line.startswith("Z ")}
+        if names:
+            return sorted(names | {"UTC"})
+    except OSError:
+        pass
+    return ["Australia/Brisbane", "Australia/Melbourne", "Australia/Perth", "Australia/Sydney", "Europe/London", "UTC"]
+
+
+LOCALES = [
+    "C.UTF-8", "da_DK.UTF-8", "de_AT.UTF-8", "de_CH.UTF-8", "de_DE.UTF-8", "en_AU.UTF-8",
+    "en_CA.UTF-8", "en_GB.UTF-8", "en_IE.UTF-8", "en_IN.UTF-8", "en_NZ.UTF-8", "en_US.UTF-8",
+    "en_ZA.UTF-8", "es_AR.UTF-8", "es_ES.UTF-8", "es_MX.UTF-8", "fi_FI.UTF-8", "fr_BE.UTF-8",
+    "fr_CA.UTF-8", "fr_CH.UTF-8", "fr_FR.UTF-8", "it_IT.UTF-8", "ja_JP.UTF-8", "ko_KR.UTF-8",
+    "nb_NO.UTF-8", "nl_BE.UTF-8", "nl_NL.UTF-8", "pl_PL.UTF-8", "pt_BR.UTF-8", "pt_PT.UTF-8",
+    "ru_RU.UTF-8", "sv_SE.UTF-8", "tr_TR.UTF-8", "uk_UA.UTF-8", "zh_CN.UTF-8", "zh_TW.UTF-8",
+]
+
+KEYMAPS = [
+    "be-latin1", "br-abnt2", "ca", "cz", "de", "de-nodeadkeys", "dk", "dvorak", "es", "fi", "fr",
+    "fr-bepo", "fr-latin9", "it", "jp106", "la-latin1", "nl", "no", "pl", "pt-latin1", "ru", "se-lat6",
+    "trq", "ua", "uk", "us", "us-acentos", "us-colemak",
+]
+
+ANSWER_KEYS = {
+    "disk", "confirm_erase", "hostname", "timezone", "locale", "keymap", "user",
+    "root_password_hash", "speaker_profile", "firmware_source", "backup", "encrypt",
+}
+
+
+def option(name):
+    args = sys.argv[2:]
+    if name not in args or args.index(name) + 1 >= len(args):
+        sys.exit("quartz-install %s: %s is needed" % (sys.argv[1], name))
+    return args[args.index(name) + 1]
+
+
+def read_answers():
+    with open(option("--answers")) as f:
+        return json.load(f)
+
+
+def read_passphrase(answers):
+    """as the real backend: from standard input, and only when the answers ask for encryption"""
+    if answers.get("encrypt") is not True:
+        return None
+    text = sys.stdin.read()
+    return text[:-1] if text.endswith("\n") else text
+
+
+def check(answers, passphrase):
+    errors = []
+
+    def error(field, message):
+        errors.append({"field": field, "message": message})
+
+    for key in sorted(ANSWER_KEYS - set(answers)):
+        error(key, "%s is missing." % key)
+    for key in sorted(set(answers) - ANSWER_KEYS):
+        error(key, "%s is not a known key." % key)
+    state = probe()
+    targets = [d["path"] for d in state["disks"] if not d["is_install_media"]]
+    if answers.get("disk") not in targets:
+        error("disk", "%s can't be installed to." % answers.get("disk"))
+    user = answers.get("user") or {}
+    if not user.get("name"):
+        error("user.name", "A username is needed.")
+    if not str(user.get("password_hash", "")).startswith("$6$"):
+        error("user.password_hash", "The password hash isn't a sha512 crypt string.")
+    if not user.get("admin") and answers.get("root_password_hash") is None:
+        error("root_password_hash", "Without an administrator the root account needs a password.")
+    sources = [s["id"] for s in state["firmware_sources"]] + ["none"]
+    if answers.get("firmware_source") not in sources:
+        error("firmware_source", "%s is not a firmware source." % answers.get("firmware_source"))
+    backup = answers.get("backup")
+    fits = [level["id"] for level in state["backup"]["levels"] if level["fits"]]
+    if backup != "none" and backup not in fits:
+        error("backup", "A %s backup doesn't fit on the install media." % backup)
+    if answers.get("encrypt") is True and not passphrase:
+        error("passphrase", "The disk is to be encrypted and no passphrase was given.")
+    elif answers.get("encrypt") is True and "passphrase-error" in scenario:
+        error("passphrase", "The passphrase has a character that can't be typed at start-up.")
+    if "validate-error" in scenario:
+        error("hostname", "%s is already used on this network." % answers.get("hostname"))
+    return errors
+
+
+def play(steps, fail_at=None, fail=None, instant=()):
+    """the event stream for a list of steps. fails after the second tick of fail_at."""
+    total = len(steps)
+    ticks = 6
+    changed = False
+    for n, (step, title) in enumerate(steps, 1):
+        changed = changed or step in FIRST_WRITE
+        emit({"type": "step", "index": n, "total": total, "id": step, "title": title})
+        emit({"type": "log", "message": "mock: %s" % title.lower()})
+        for tick in range(1, ticks + 1):
+            if step in instant:
+                break
+            time.sleep(delay)
+            emit(
+                {
+                    "type": "progress",
+                    "percent": round(100 * ((n - 1) * ticks + tick) / (total * ticks)),
+                    "message": "%s, part %d of %d" % (title, tick, ticks),
+                }
+            )
+            if step == fail_at and tick == 2:
+                emit({"type": "log", "message": "mock: this is where it goes wrong"})
+                emit(dict(fail, type="error", disk_changed=changed))
+                return 1
+    return 0
+
+
+def run(answers, passphrase):
+    errors = check(answers, passphrase)
+    if errors:
+        emit({"type": "error", "id": "invalid-answers", "message": errors[0]["message"], "disk_changed": False})
+        return 2
+    if answers.get("confirm_erase") is not True:
+        emit({"type": "error", "id": "not-confirmed", "message": "confirm_erase is not true.", "disk_changed": False})
+        return 2
+    steps = list(INSTALL_STEPS)
+    # with no backup asked for the step is still announced and ends at once
+    instant = ("backup",) if answers["backup"] == "none" else ()
+    fail_at = fail = None
+    if "backup-fail" in scenario and answers["backup"] != "none":
+        fail_at = "backup"
+        fail = {"id": "backup-failed", "message": "The backup doesn't match the disk: super differs at 4.1 GiB."}
+    elif "fail" in scenario:
+        fail_at = "system"
+        fail = {"id": "step-failed", "message": "system: unsquashfs ended with status 1: no space left on device."}
+    status = play(steps, fail_at, fail, instant)
+    if status == 0:
+        warnings = []
+        if answers["firmware_source"] == "none":
+            warnings.append("No device firmware was installed: sound, battery status and 3d acceleration won't work.")
+        emit({"type": "done", "reboot_needed": True, "warnings": warnings})
+    return status
+
+
+def known_backup():
+    backup = option("--backup")
+    if backup not in [b["id"] for b in EXISTING]:
+        emit({"type": "error", "id": "backup-not-found", "message": "There is no backup called %s." % backup})
+        sys.exit(2)
+    return backup
+
+
+def verify():
+    backup = known_backup()
+    keep("verify.json", {"backup": backup})
+    fail = {"id": "backup-corrupt", "message": "%s is damaged: modem_a.img doesn't match its checksum." % backup}
+    steps = [("verify-backup", "Checking the backup")]
+    status = play(steps, "verify-backup" if "backup-fail" in scenario else None, fail)
+    if status == 0:
+        emit({"type": "done", "ok": True, "id": backup, "reboot_needed": True, "warnings": []})
+    return status
+
+
+def restore():
+    backup = known_backup()
+    disk = option("--disk")
+    if "--confirm" not in sys.argv:
+        emit({"type": "error", "id": "not-confirmed", "message": "--confirm is needed.", "disk_changed": False})
+        return 2
+    keep("restore.json", {"backup": backup, "disk": disk})
+    steps = [
+        ("check", "Checking"),
+        ("verify-backup", "Checking the backup"),
+        ("partition-table", "Writing the partition table"),
+        ("partitions", "Writing the partitions"),
+        ("verify", "Reading the disk back"),
+        ("finish", "Finishing"),
+    ]
+    fail = {"id": "step-failed", "message": "partitions: %s: input/output error at 11.2 GiB." % disk}
+    status = play(steps, "partitions" if "restore-fail" in scenario else None, fail)
+    if status == 0:
+        partial = backup.endswith("required")
+        emit(
+            {
+                "type": "done",
+                "reboot_needed": True,
+                "complete": not partial,
+                "not_restored": ["super", "userdata"] if partial else [],
+                "warnings": ["The stock OS itself (super, userdata) was not in this backup and is not on the disk."]
+                if partial
+                else [],
+            }
+        )
+    return status
+
+
+def cancelled(signum, frame):
+    emit({"type": "error", "id": "cancelled", "message": "Stopped on request.", "disk_changed": False})
+    sys.exit(130)
+
+
+def main():
+    global log_file
+    if len(sys.argv) < 2:
+        sys.exit("usage: quartz-install probe|lists|validate|run|backups|verify|restore")
+    command = sys.argv[1]
+    if command == "probe":
+        print(json.dumps(probe()))
+    elif command == "lists":
+        kinds = {"timezones": timezones, "locales": lambda: LOCALES, "keymaps": lambda: KEYMAPS}
+        if len(sys.argv) != 3 or sys.argv[2] not in kinds:
+            sys.exit("usage: quartz-install lists timezones|locales|keymaps")
+        print(json.dumps(kinds[sys.argv[2]]()))
+    elif command == "validate":
+        answers = read_answers()
+        errors = check(answers, read_passphrase(answers))
+        print(json.dumps({"ok": not errors, "errors": errors}))
+        sys.exit(1 if errors else 0)
+    elif command == "backups":
+        print(json.dumps(existing()))
+    elif command in ("run", "verify", "restore"):
+        signal.signal(signal.SIGINT, cancelled)
+        signal.signal(signal.SIGTERM, cancelled)
+        path = os.environ.get("QUARTZ_INSTALL_LOG")
+        if path:
+            log_file = open(path, "a")
+        if command == "run":
+            answers = read_answers()
+            passphrase = read_passphrase(answers)
+            keep("answers.json", answers)
+            if passphrase is not None:
+                keep("stdin.json", {"length": len(passphrase), "expected": passphrase == os.environ.get("QUARTZ_MOCK_PASSPHRASE")})
+            sys.exit(run(answers, passphrase))
+        sys.exit(verify() if command == "verify" else restore())
+    else:
+        sys.exit("unknown command: %s" % command)
+
+
+main()

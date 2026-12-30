@@ -1,0 +1,13 @@
+{
+ "online": true,
+ "interfaces": [
+  {
+   "name": "enx00e04c680001",
+   "type": "ethernet",
+   "state": "up",
+   "addresses": [
+    "192.168.1.20"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,4 @@
+work/
+tui/target/
+tui/dist/
+__pycache__/

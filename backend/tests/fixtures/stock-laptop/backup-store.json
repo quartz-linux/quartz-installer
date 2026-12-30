@@ -1,0 +1,8 @@
+{
+ "store": {
+  "path": "/dev/sda8",
+  "free_bytes": 30303846400,
+  "filesystem": "ext4"
+ },
+ "existing": []
+}

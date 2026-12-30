@@ -1,0 +1,12 @@
+# fedora kde, what the working laptop runs
+@^kde-desktop-environment
+glibc-all-langpacks
+grubby
+grub2-tools-minimal
+btrfs-progs
+linux-firmware
+quartz
+alloy-manager
+kernel
+kernel-modules
+kernel-modules-extra

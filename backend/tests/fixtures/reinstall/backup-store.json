@@ -1,0 +1,17 @@
+{
+ "store": {
+  "path": "/dev/sda8",
+  "free_bytes": 22544384000,
+  "filesystem": "ext4"
+ },
+ "existing": [
+  {
+   "id": "20261231-101500-full",
+   "created": "2026-12-31T10:15:00Z",
+   "level": "full",
+   "source_disk_model": "KINGSTON SNV3S500G",
+   "size_bytes": 7759462400,
+   "verified": true
+  }
+ ]
+}

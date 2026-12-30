@@ -1,0 +1,14 @@
+{
+ "disk": "/dev/nvme0n1",
+ "confirm_erase": true,
+ "hostname": "quartz",
+ "timezone": "Australia/Sydney",
+ "locale": "en_AU.UTF-8",
+ "keymap": "us",
+ "user": {"name": "sam", "fullname": "Sam Example", "password_hash": "$6$4rT1Zq0mV7xNsWcE$FIPlXyMkto9SuASNshlIxVNLvPZ9zpGssngngggSpRlYkpIl0sMaMjshn58y/yUPGRb3PVOJZdZt4VG609Rmt1", "admin": true},
+ "root_password_hash": null,
+ "speaker_profile": "quiet",
+ "firmware_source": "stock:/dev/nvme0n1",
+ "backup": "required",
+ "encrypt": false
+}

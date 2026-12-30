@@ -1,0 +1,2336 @@
+#!/usr/bin/python3
+# installs fedora on an hp googlebook 14 from the install stick. the front ends
+# (terminal and graphical) only talk to this program: see installer/INTERFACE.md
+# for the commands, the answers file and the events it prints.
+#
+# standard library only, so it runs on the stick, on the installed system (for
+# adding firmware later) and on a workstation for tests without anything extra.
+
+import argparse
+import contextlib
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+VERSION = "0.1.0"
+RUN_DIR = "/run/quartz-install"
+LOG_PATH = "/var/log/quartz-install.log"
+MEDIA_LABEL = "gb-install"
+STORE_LABEL = "gb-store"
+# the stick as installer/image/make-stick.sh lays it out. the store is only
+# ever grown or written on a disk that looks exactly like this.
+STICK_LAYOUT = ["vbmeta_a", "init_boot_a", "vendor_boot_a", "boot_a", "dtbo_a", "misc", MEDIA_LABEL, STORE_LABEL]
+BUNDLE_NAME = "quartz-firmware.tar"
+# where the board's devicetree tells the kernel to look, under /usr/lib/firmware
+FW_SUBDIR = "qcom/x1e80100/google/quartz"
+DATA_DIRS = ["/usr/share/quartz-installer", "/usr/local/share/quartz-installer"]
+
+MIB = 1024 * 1024
+LINUX_FS = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+# name, size in MiB (0: the rest), type guid, attributes. the first six are what
+# the firmware looks at. types and the vbmeta attributes are copied from the
+# stock gpt: vboot finds a slot by the android vbmeta type and orders slots by
+# the priority and successful bits on that entry (tools/make-usb-image.sh).
+PARTITIONS = [
+    ("vbmeta_a", 4, "88434509-D9D1-487D-B82C-15EF964CBD4B", "GUID:48,49,50,51,56"),
+    ("init_boot_a", 8, LINUX_FS, None),
+    ("vendor_boot_a", 32, LINUX_FS, None),
+    ("boot_a", 64, "FE3A2A5D-4F32-41A7-B725-ACCC3285A309", None),
+    ("dtbo_a", 8, LINUX_FS, None),
+    ("misc", 4, LINUX_FS, None),
+    ("boot", 2048, LINUX_FS, None),
+    ("root", 0, LINUX_FS, None),
+]
+# the boot partitions and the image that goes on each. vbmeta comes with the
+# installer, the rest from the quartz-boot package in the installed system.
+BOOT_IMAGES = ["boot", "init_boot", "vendor_boot", "dtbo"]
+MIN_DISK_BYTES = 16 * 1024 * MIB
+# what cryptsetup and systemd take from a prompt at boot
+PASSPHRASE_MAX_BYTES = 512
+# the passphrase is typed on the built-in keyboard, which hangs off the chrome
+# ec on a qualcomm spi bus (the devicetree's spi13, with gpi as its dma). none
+# of that is built into the kernel, so every initramfs has to carry it,
+# whatever dracut works out about the machine it runs on.
+LUKS_DRACUT_CONF = """\
+# written by quartz-install: the root filesystem is encrypted, and the
+# passphrase is typed on the built-in keyboard before it's unlocked
+add_dracutmodules+=" crypt systemd-cryptsetup "
+add_drivers+=" dm-crypt cros_ec_keyb cros_ec_spi spi-geni-qcom gpi "
+"""
+
+STEPS = [
+    # id, title, share of the progress bar
+    ("check", "Checking", 2),
+    ("firmware-harvest", "Collecting device firmware", 3),
+    ("backup", "Backing up the stock system", 20),
+    ("partition", "Partitioning", 2),
+    ("format", "Formatting", 3),
+    ("system", "Copying the system", 55),
+    ("configure", "Configuring", 6),
+    ("firmware-install", "Installing device firmware", 3),
+    ("boot", "Setting up boot", 22),
+    ("finish", "Finishing", 2),
+]
+
+# what each part of the device firmware is needed for, and the file that shows
+# it's there. the wifi board file isn't in this list: it's made from
+# linux-firmware at install time and needs nothing from the stock system.
+FW_PARTS = {
+    "adsp": (["adsp.mdt", "adsp.mbn"], "battery and charging status, audio, usb-c role switching and displays over usb-c"),
+    "cdsp": (["cdsp.mdt", "cdsp.mbn"], "the compute dsp"),
+    "gpu": (["gen70500_zap.mbn"], "3d acceleration"),
+    "video": (["vpu30_4v.mbn"], "hardware video decoding"),
+}
+
+HASH_RE = re.compile(r"\$6\$(rounds=\d+\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+RESERVED_USERS = {
+    "root", "bin", "daemon", "adm", "sync", "shutdown", "halt", "mail", "operator",
+    "games", "ftp", "nobody", "wheel", "sddm", "gdm", "polkitd", "dbus",
+}
+ANSWER_KEYS = {
+    "disk", "confirm_erase", "hostname", "timezone", "locale", "keymap", "user",
+    "root_password_hash", "speaker_profile", "firmware_source", "backup", "encrypt",
+}
+USER_KEYS = {"name", "fullname", "password_hash", "admin"}
+
+
+class Refused(Exception):
+    """stopped before anything was done. exit status 2."""
+
+    def __init__(self, error_id, message):
+        super().__init__(message)
+        self.error_id = error_id
+
+
+class Failed(Exception):
+    def __init__(self, error_id, message):
+        super().__init__(message)
+        self.error_id = error_id
+
+
+class Cancelled(Exception):
+    pass
+
+
+def fixture_dir():
+    return os.environ.get("QUARTZ_INSTALL_FIXTURE")
+
+
+def fixture_json(name):
+    d = fixture_dir()
+    if d and os.path.exists(os.path.join(d, name)):
+        with open(os.path.join(d, name)) as f:
+            return json.load(f)
+    return None
+
+
+def mask(text):
+    return HASH_RE.sub("[hash]", text)
+
+
+def data_file(name):
+    dirs = [os.environ["QUARTZ_INSTALL_DATA"]] if os.environ.get("QUARTZ_INSTALL_DATA") else []
+    for d in dirs + DATA_DIRS:
+        if os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return None
+
+
+def run_quiet(args, **kw):
+    return subprocess.run(args, capture_output=True, text=True, **kw)
+
+
+# disks
+
+LSBLK_COLUMNS = "NAME,PATH,TYPE,SIZE,START,MODEL,TRAN,RM,PTTYPE,FSTYPE,LABEL,PARTLABEL,MOUNTPOINTS"
+
+
+def lsblk(device=None):
+    if device is None:
+        data = fixture_json("lsblk.json")
+        if data is not None:
+            return data["blockdevices"]
+    args = ["lsblk", "-J", "-b", "-o", LSBLK_COLUMNS]
+    if device:
+        args.append(device)
+    r = run_quiet(args)
+    if r.returncode != 0:
+        return []
+    return json.loads(r.stdout)["blockdevices"]
+
+
+def descendants(node):
+    for child in node.get("children") or []:
+        yield child
+        yield from descendants(child)
+
+
+def classify(disk):
+    """what's on a disk, from its partition table alone."""
+    parts = [c for c in disk.get("children") or [] if c.get("type") == "part"]
+    labels = {c.get("partlabel") for c in parts}
+    if not disk.get("pttype") and not disk.get("fstype") and not parts:
+        return "empty"
+    if disk.get("pttype") and not parts:
+        return "empty"
+    if disk.get("pttype") == "gpt":
+        if {"super", "modem_a"} <= labels:
+            return "stock"
+        if {"vbmeta_a", "boot_a", "dtbo_a", "boot", "root"} <= labels and "super" not in labels:
+            return "quartz"
+    return "other"
+
+
+def luks_root(disk):
+    """an earlier install whose root partition is a luks container."""
+    return any(n.get("partlabel") == "root" and n.get("fstype") == "crypto_LUKS" for n in descendants(disk))
+
+
+def is_mounted(disk):
+    for node in [disk, *descendants(disk)]:
+        if any(m for m in node.get("mountpoints") or []):
+            return True
+    return False
+
+
+def holds_install_media(disk):
+    for node in [disk, *descendants(disk)]:
+        if node.get("label") == MEDIA_LABEL:
+            return True
+        # off the stick (a test machine, the installed system) the running
+        # root's disk plays the same part: it must never be a target
+        if any(m in ("/", "/run/initramfs/live") for m in node.get("mountpoints") or []):
+            return True
+    return False
+
+
+def disk_list():
+    disks = []
+    for d in lsblk():
+        if d.get("type") != "disk" or re.match(r"^(zram|ram|loop)", d.get("name", "")):
+            continue
+        disks.append({
+            "path": d["path"],
+            "size_bytes": int(d.get("size") or 0),
+            "model": (d.get("model") or "").strip(),
+            "transport": d.get("tran") or "",
+            "removable": bool(d.get("rm")),
+            "is_install_media": holds_install_media(d),
+            "contents": classify(d),
+            "mounted": is_mounted(d),
+            "encrypted": classify(d) == "quartz" and luks_root(d),
+        })
+    return sorted(disks, key=lambda d: d["path"])
+
+
+def partition_path(device, label):
+    for d in lsblk(device):
+        for node in [d, *descendants(d)]:
+            if node.get("partlabel") == label:
+                return node["path"]
+    return None
+
+
+def blkid_uuid(device):
+    return run_quiet(["blkid", "-s", "UUID", "-o", "value", device]).stdout.strip()
+
+
+def find_by_fs_label(label):
+    for d in lsblk():
+        for node in [d, *descendants(d)]:
+            if node.get("label") == label:
+                return node
+    return None
+
+
+# lists
+
+def system_timezones(root="/"):
+    names = {"UTC"}
+    path = os.path.join(root, "usr/share/zoneinfo/tzdata.zi")
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] == "Z":
+                    names.add(p[1])
+                elif len(p) >= 3 and p[0] == "L":
+                    names.add(p[2])
+    return sorted(n for n in names if "/" in n or n == "UTC")
+
+
+def system_keymaps(root="/"):
+    names = set()
+    for base in ("usr/lib/kbd/keymaps", "usr/share/keymaps"):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, base)):
+            # include files are fragments, not keymaps (localectl skips them too)
+            dirnames[:] = [d for d in dirnames if d != "include"]
+            for name in filenames:
+                m = re.match(r"^(.+)\.map(\.gz|\.zst|\.xz)?$", name)
+                if m:
+                    names.add(m.group(1))
+    return sorted(names)
+
+
+def system_locales():
+    r = run_quiet(["localedef", "--list-archive"])
+    names = {re.sub(r"\.utf8$", ".UTF-8", n) for n in r.stdout.split() if n.endswith(".utf8")} if r.returncode == 0 else set()
+    return sorted(names | {"C.UTF-8"})
+
+
+def get_lists():
+    data = fixture_json("lists.json")
+    if data is None:
+        # the lists made from the system on the stick, so what's offered is
+        # what the installed system has
+        media = find_media(mount=False)
+        for path in [os.path.join(media, "payload/lists.json") if media else None, data_file("lists.json")]:
+            if path and os.path.exists(path):
+                with open(path) as f:
+                    data = json.load(f)
+                break
+    if data is None:
+        data = {"timezones": system_timezones(), "locales": system_locales(), "keymaps": system_keymaps()}
+    return data
+
+
+# the install media
+
+def find_media(mount=True):
+    """directory of the stick's data partition, mounted read only if needed."""
+    if os.environ.get("QUARTZ_INSTALL_MEDIA"):
+        return os.environ["QUARTZ_INSTALL_MEDIA"]
+    if fixture_dir():
+        return None
+    node = find_by_fs_label(MEDIA_LABEL)
+    if not node:
+        return None
+    mounts = [m for m in node.get("mountpoints") or [] if m]
+    if mounts:
+        return mounts[0]
+    if not mount or os.geteuid() != 0:
+        return None
+    where = os.path.join(RUN_DIR, "media")
+    os.makedirs(where, exist_ok=True)
+    # noload: a stick that was pulled mid-write somewhere else shouldn't get a
+    # journal replay from a read-only user
+    if run_quiet(["mount", "-o", "ro,noload", node["path"], where]).returncode != 0:
+        return None
+    return where
+
+
+def payload_info():
+    data = fixture_json("payload.json")
+    if data is not None:
+        return data
+    media = find_media()
+    if not media or not os.path.exists(os.path.join(media, "payload/rootfs.squashfs")):
+        return {"found": False}
+    info = {"found": True}
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(media, "payload/payload.json")) as f:
+            info.update(json.load(f))
+    return info
+
+
+# the backup store: the last partition of the stick
+
+def store_disk():
+    """the stick and its store partition, if the layout is the install
+    media's own. anything else is left alone."""
+    for d in lsblk():
+        parts = [c for c in d.get("children") or [] if c.get("type") == "part"]
+        if [c.get("partlabel") for c in parts] == STICK_LAYOUT and parts[-1].get("label") == STORE_LABEL \
+                and parts[-1].get("fstype") == "ext4":
+            return d, parts[-1]
+    return None, None
+
+
+def store_growable(disk, part):
+    """bytes between the end of the store partition and the end of the stick.
+    the image is written to sticks of any size, so this is usually most of it."""
+    if part.get("start") is None:
+        return 0
+    end = int(part["start"]) * 512 + int(part["size"])
+    return max(0, int(disk["size"]) - end - 2 * MIB)
+
+
+def grow_store(disk, part, log):
+    """extends the store partition to the end of the stick and the mounted
+    filesystem with it. ext4 grows while mounted, so nothing is unmounted."""
+    number = re.search(r"(\d+)$", part["path"]).group(1)
+    # the backup gpt header goes to the real end of the stick, then the last
+    # partition's end moves. the first seven entries keep every byte.
+    steps = [
+        (["sfdisk", "--no-reread", "--force", "--relocate", "gpt-bak-std", disk["path"]], None),
+        (["sfdisk", "--no-reread", "--force", "-N", number, disk["path"]], ", +\n"),
+        (["partx", "-u", disk["path"]], None),
+        (["udevadm", "settle"], None),
+        (["resize2fs", part["path"]], None),
+    ]
+    for args, text in steps:
+        r = run_quiet(args, input=text)
+        log("$ %s: %s" % (" ".join(args), (r.stdout + r.stderr).strip().replace("\n", " | ")[-300:]))
+        if r.returncode != 0 and args[0] in ("resize2fs", "sfdisk"):
+            raise OSError("growing the store failed at %s" % args[0])
+
+
+def open_store(write=False, log=lambda line: None):
+    """the store's directory, mounted if needed, or None when there's no
+    store. with write=True it's grown to the end of the stick first."""
+    if os.environ.get("QUARTZ_INSTALL_STORE"):
+        return os.environ["QUARTZ_INSTALL_STORE"]
+    if fixture_dir() or os.geteuid() != 0:
+        return None
+    disk, part = store_disk()
+    if not part:
+        return None
+    mounted = [m for m in part.get("mountpoints") or [] if m]
+    if mounted:
+        where = mounted[0]
+        if write and run_quiet(["mount", "-o", "remount,rw", where]).returncode != 0:
+            return None
+    else:
+        where = os.path.join(RUN_DIR, "store")
+        os.makedirs(where, exist_ok=True)
+        if run_quiet(["mount", "-o", "rw" if write else "ro", part["path"], where]).returncode != 0:
+            return None
+    if write and store_growable(disk, part) > 64 * MIB:
+        grow_store(disk, part, log)
+    return where
+
+
+def settle_store(store):
+    """after writing: everything on the stick, and the store read-only again
+    so pulling the stick later can't hurt it."""
+    run_quiet(["sync"])
+    if not os.environ.get("QUARTZ_INSTALL_STORE"):
+        run_quiet(["mount", "-o", "remount,ro", store])
+
+
+def store_info():
+    data = fixture_json("backup-store.json")
+    if data is not None:
+        return data.get("store"), data.get("existing", [])
+    store = open_store()
+    if os.environ.get("QUARTZ_INSTALL_STORE"):
+        st = os.statvfs(store)
+        return {"path": store, "free_bytes": st.f_bavail * st.f_frsize, "filesystem": "directory"}, list_backups(store)
+    disk, part = store_disk()
+    if not part:
+        return None, []
+    # what the store will hold once it's grown: ext4 keeps about 2% for itself
+    grow = int(store_growable(disk, part) * 0.98)
+    if store:
+        st = os.statvfs(store)
+        free = st.f_bavail * st.f_frsize
+    else:
+        free = int(int(part["size"]) * 0.9)
+    return {"path": part["path"], "free_bytes": free + grow, "filesystem": "ext4"}, list_backups(store) if store else []
+
+
+# backups of the stock disk
+
+BACKUP_LEVELS = {
+    # level: partitions left out, description
+    "required": ({"userdata", "super"},
+                 "Partition table, every partition except the stock OS (super) and user data, and the device firmware. "
+                 "Keeps everything unique to this laptop. Going back to stock also needs the stock OS from elsewhere."),
+    "full": ({"userdata"},
+             "Everything in required, plus the stock OS (super). Enough to put the stock system back. "
+             "User data is not included: it is encrypted and was erased when the bootloader was unlocked."),
+}
+# room for the firmware bundle, the tables and the manifest
+BACKUP_EXTRA_BYTES = 160 * MIB
+PRIVACY_LINE = "A backup holds this laptop's serial numbers and keys. It stays on this stick and is sent nowhere."
+
+
+def backup_fits(estimate, free):
+    return estimate <= free - max(64 * MIB, free // 20)
+
+
+def backup_levels(disk_node, free):
+    """upper bounds from partition sizes. empty space compresses to nearly
+    nothing, so the real size is usually far smaller."""
+    levels = []
+    parts = [c for c in disk_node.get("children") or [] if c.get("type") == "part"]
+    for level, (skip, description) in BACKUP_LEVELS.items():
+        estimate = sum(int(c.get("size") or 0) for c in parts if c.get("partlabel") not in skip) + BACKUP_EXTRA_BYTES
+        levels.append({"id": level, "estimate_bytes": estimate, "fits": free is not None and backup_fits(estimate, free),
+                       "description": description})
+    return levels
+
+
+def guid_text(raw):
+    return str(uuid.UUID(bytes_le=bytes(raw))).upper()
+
+
+def read_gpt(f):
+    size = f.seek(0, 2)
+    for ss in (512, 4096):
+        f.seek(ss)
+        header = f.read(92)
+        if header[:8] == b"EFI PART":
+            break
+    else:
+        raise ValueError("no gpt")
+    first_usable, last_usable = struct.unpack_from("<QQ", header, 40)
+    entries_lba, count, entry_size = struct.unpack_from("<QII", header, 72)
+    f.seek(entries_lba * ss)
+    table = f.read(count * entry_size)
+    parts = []
+    for i in range(count):
+        e = table[i * entry_size:(i + 1) * entry_size]
+        if e[:16] == bytes(16):
+            continue
+        first, last, attrs = struct.unpack_from("<QQQ", e, 32)
+        parts.append({
+            "number": i + 1, "name": e[56:128].decode("utf-16le").split("\0")[0],
+            "type": guid_text(e[:16]), "uuid": guid_text(e[16:32]),
+            "first_lba": first, "last_lba": last, "attributes": "0x%016x" % attrs,
+            "size_bytes": (last - first + 1) * ss,
+        })
+    return {"sector_size": ss, "disk_bytes": size, "disk_guid": guid_text(header[56:72]),
+            "first_usable_lba": first_usable, "last_usable_lba": last_usable, "partitions": parts}
+
+
+def sha_file(path, on_bytes=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(4 * MIB)
+            if not chunk:
+                return h.hexdigest()
+            h.update(chunk)
+            if on_bytes:
+                on_bytes(len(chunk))
+
+
+def stop_process(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    if proc.stdin and not proc.stdin.closed:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+
+
+def compress_range(disk, offset, length, out_path, on_bytes):
+    """one partition as a zstd stream. returns the sha256 of what was read
+    from the disk. raw, not filesystem-aware: half of these partitions have no
+    filesystem linux can read, and zstd makes empty space cost nearly nothing."""
+    proc = subprocess.Popen(["zstd", "-q", "-T0", "-3", "-f", "-o", out_path], stdin=subprocess.PIPE)
+    h = hashlib.sha256()
+    try:
+        disk.seek(offset)
+        left = length
+        while left:
+            chunk = disk.read(min(4 * MIB, left))
+            if not chunk:
+                raise OSError("the disk ended early")
+            h.update(chunk)
+            try:
+                proc.stdin.write(chunk)
+            except BrokenPipeError:
+                raise OSError("could not write %s (is the stick full?)" % os.path.basename(out_path))
+            left -= len(chunk)
+            on_bytes(len(chunk))
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise OSError("could not write %s (is the stick full?)" % os.path.basename(out_path))
+    finally:
+        stop_process(proc)
+    with open(out_path, "rb") as f:
+        os.fsync(f.fileno())
+    return h.hexdigest()
+
+
+def expand_stream(path, sink, on_bytes):
+    """decompresses a stored stream into sink(chunk). returns sha256 and length."""
+    proc = subprocess.Popen(["zstd", "-q", "-d", "-c", path], stdout=subprocess.PIPE)
+    h = hashlib.sha256()
+    total = 0
+    try:
+        while True:
+            chunk = proc.stdout.read(4 * MIB)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+            if sink:
+                sink(chunk)
+            on_bytes(len(chunk))
+        if proc.wait() != 0:
+            raise OSError("%s is damaged" % os.path.basename(path))
+    finally:
+        stop_process(proc)
+        proc.stdout.close()
+    return h.hexdigest(), total
+
+
+def backup_dir(store, backup_id):
+    if not re.match(r"^[0-9A-Za-z._-]+$", backup_id or ""):
+        return None
+    return os.path.join(store, "backups", backup_id)
+
+
+def load_manifest(directory):
+    with open(os.path.join(directory, "manifest.json")) as f:
+        return json.load(f)
+
+
+def save_manifest(directory, manifest):
+    tmp = os.path.join(directory, "manifest.json.part")
+    with open(tmp, "w") as f:
+        json.dump(manifest, f, indent=1)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, os.path.join(directory, "manifest.json"))
+
+
+def list_backups(store):
+    out = []
+    for name in list_dir(os.path.join(store, "backups")):
+        directory = os.path.join(store, "backups", name)
+        try:
+            m = load_manifest(directory)
+        except (OSError, ValueError):
+            continue
+        if name.endswith(".partial"):
+            continue
+        size = sum(os.path.getsize(full) for _, full in walk_files(directory))
+        out.append({"id": m["id"], "created": m["created"], "level": m["level"],
+                    "source_disk_model": m.get("source_disk_model", ""), "size_bytes": size,
+                    "verified": bool(m.get("verified"))})
+    return sorted(out, key=lambda b: b["id"])
+
+
+def backup_payload_bytes(manifest):
+    return sum(p["size_bytes"] for p in manifest["partitions"] if p["included"])
+
+
+def make_backup(device, level, store, firmware_staging, fw_missing, on_fraction, log):
+    """writes backups/<id>.partial, re-reads and checks it, and only then
+    gives it its final name. returns the manifest. raises OSError when
+    anything is off, with the partial directory removed."""
+    skip = BACKUP_LEVELS[level][0]
+    root = os.path.join(store, "backups")
+    os.makedirs(root, exist_ok=True)
+    for name in list_dir(root):
+        if name.endswith(".partial"):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    backup_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + level
+    final = os.path.join(root, backup_id)
+    work = final + ".partial"
+    os.makedirs(os.path.join(work, "parts"))
+    try:
+        node = (lsblk(device) or [{}])[0]
+        with open(device, "rb") as disk:
+            gpt = read_gpt(disk)
+            ss = gpt["sector_size"]
+            regions = {
+                "primary": (0, gpt["first_usable_lba"] * ss),
+                "backup": ((gpt["last_usable_lba"] + 1) * ss, gpt["disk_bytes"] - (gpt["last_usable_lba"] + 1) * ss),
+            }
+            tables = {}
+            for name, (offset, length) in regions.items():
+                disk.seek(offset)
+                data = disk.read(length)
+                with open(os.path.join(work, "gpt-%s.bin" % name), "wb") as f:
+                    f.write(data)
+                    os.fsync(f.fileno())
+                tables[name] = {"file": "gpt-%s.bin" % name, "offset": offset, "bytes": length,
+                                "sha256": hashlib.sha256(data).hexdigest()}
+            # a readable copy, for putting the table back by hand with sfdisk
+            dump = run_quiet(["sfdisk", "--dump", device]).stdout
+            with open(os.path.join(work, "gpt.sfdisk"), "w") as f:
+                f.write(dump)
+            manifest = {
+                "format": 1, "id": backup_id, "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "level": level, "tool_version": VERSION, "machine_model": machine_info()["model"],
+                "source_disk_model": (node.get("model") or "").strip(), "source_disk_bytes": gpt["disk_bytes"],
+                "sector_size": ss, "disk_guid": gpt["disk_guid"], "first_usable_lba": gpt["first_usable_lba"],
+                "last_usable_lba": gpt["last_usable_lba"], "tables": tables, "partitions": [],
+                "not_included": sorted(p["name"] for p in gpt["partitions"] if p["name"] in skip),
+                "firmware": None, "verified": False,
+            }
+            total = sum(p["size_bytes"] for p in gpt["partitions"] if p["name"] not in skip) or 1
+            done = [0]
+
+            def count(n, share=0.6, base=0.0):
+                done[0] += n
+                on_fraction(base + share * done[0] / total, done[0], total)
+
+            for p in gpt["partitions"]:
+                entry = dict(p, included=p["name"] not in skip)
+                if entry["included"]:
+                    entry["file"] = "parts/%02d-%s.img.zst" % (p["number"], p["name"])
+                    stored = os.path.join(work, entry["file"])
+                    entry["sha256"] = compress_range(disk, p["first_lba"] * ss, p["size_bytes"], stored, count)
+                    entry["stored_bytes"] = os.path.getsize(stored)
+                    entry["stored_sha256"] = sha_file(stored)
+                manifest["partitions"].append(entry)
+        if firmware_staging and any(True for _ in walk_files(firmware_staging)):
+            write_bundle(firmware_staging, os.path.join(work, BUNDLE_NAME))
+            manifest["firmware"] = {"file": BUNDLE_NAME, "sha256": sha_file(os.path.join(work, BUNDLE_NAME)),
+                                    "missing": fw_missing}
+        save_manifest(work, manifest)
+        # the check has to read the stick, not the page cache
+        run_quiet(["sync"])
+        with contextlib.suppress(OSError):
+            with open("/proc/sys/vm/drop_caches", "w") as f:
+                f.write("1\n")
+        done[0] = 0
+        errors = verify_backup(work, manifest, lambda n: count(n, 0.4, 0.6))
+        if errors:
+            raise OSError("the backup didn't read back correctly: " + "; ".join(errors[:3]))
+        manifest["verified"] = True
+        manifest["verified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        save_manifest(work, manifest)
+        os.rename(work, final)
+        run_quiet(["sync"])
+        log("backup %s: %d MiB on the stick for %d MiB of partitions" % (
+            backup_id, sum(os.path.getsize(full) for _, full in walk_files(final)) // MIB, total // MIB))
+        return manifest
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+
+def verify_backup(directory, manifest, on_bytes):
+    """re-reads every file of a backup. returns a list of problems, empty
+    when all of it matches the manifest."""
+    errors = []
+
+    def check(rel, sha, what):
+        try:
+            if sha_file(os.path.join(directory, rel)) != sha:
+                errors.append("%s doesn't match its checksum" % what)
+                return False
+        except OSError as e:
+            errors.append("%s: %s" % (what, e.strerror or e))
+            return False
+        return True
+
+    for name, table in manifest["tables"].items():
+        check(table["file"], table["sha256"], "the %s partition table" % name)
+    if manifest.get("firmware"):
+        check(manifest["firmware"]["file"], manifest["firmware"]["sha256"], "the firmware bundle")
+    for p in manifest["partitions"]:
+        if not p["included"]:
+            continue
+        if not check(p["file"], p["stored_sha256"], p["name"]):
+            on_bytes(p["size_bytes"])
+            continue
+        try:
+            sha, length = expand_stream(os.path.join(directory, p["file"]), None, on_bytes)
+        except OSError as e:
+            errors.append("%s: %s" % (p["name"], e))
+            continue
+        if sha != p["sha256"] or length != p["size_bytes"]:
+            errors.append("%s doesn't unpack to what was read from the disk" % p["name"])
+    return errors
+
+
+def backup_info():
+    store, existing = store_info()
+    stock = [d for d in lsblk() if d.get("type") == "disk" and classify(d) == "stock" and not holds_install_media(d)]
+    return {
+        "disk": stock[0]["path"] if stock else None,
+        "store": store,
+        # only a stock layout is worth a backup: an earlier install of this
+        # project is restored by installing again
+        "levels": backup_levels(stock[0], store["free_bytes"] if store else None) if stock else [],
+        "existing": existing,
+        "privacy": PRIVACY_LINE,
+    }
+
+
+# device firmware
+
+def firmware_missing(names):
+    """which parts a set of file names (relative to FW_SUBDIR) lacks."""
+    names = set(names)
+    return [part for part, (files, _) in FW_PARTS.items() if not names & set(files)]
+
+
+def without_firmware_warnings(missing):
+    return ["Without the %s firmware: no %s." % (part, FW_PARTS[part][1]) for part in missing]
+
+
+def lp_partitions(super_path):
+    """the logical partitions of an android "super" partition, as name ->
+    list of (sectors, type, start sector). same reading of the metadata as
+    the community repository's tools/lpextract.py: primary copy, slot 0."""
+    with open(super_path, "rb") as f:
+        f.seek(4096)
+        geometry = f.read(4096)
+        magic, = struct.unpack_from("<I", geometry)
+        if magic != 0x616C4467:
+            raise ValueError("no logical partition table on %s" % super_path)
+        max_size, _slots, _lbs = struct.unpack_from("<III", geometry, 40)
+        f.seek(4096 * 3)
+        m = f.read(max_size)
+    magic, _major, _minor, header_size = struct.unpack_from("<IHHI", m)
+    if magic != 0x414C5030:
+        raise ValueError("no logical partition metadata on %s" % super_path)
+    tables = [struct.unpack_from("<III", m, 80 + 12 * i) for i in range(4)]
+
+    def entries(i):
+        offset, count, size = tables[i]
+        return [m[header_size + offset + k * size:header_size + offset + (k + 1) * size] for k in range(count)]
+
+    extents = [struct.unpack_from("<QIQI", e) for e in entries(1)]
+    parts = {}
+    for e in entries(0):
+        name = e[:36].split(b"\0")[0].decode()
+        _attrs, first, count, _group = struct.unpack_from("<IIII", e, 36)
+        parts[name] = [(n, kind, start) for n, kind, start, _dev in extents[first:first + count]]
+    return parts
+
+
+class Mounts:
+    """mounts and mappings made for one job, undone in reverse order."""
+
+    def __init__(self, log=lambda line: None):
+        self.stack = contextlib.ExitStack()
+        self.log = log
+        self.count = 0
+
+    def close(self):
+        self.stack.close()
+
+    def tempdir(self, name):
+        os.makedirs(RUN_DIR, exist_ok=True)
+        self.count += 1
+        d = os.path.join(RUN_DIR, "%s-%d-%d" % (name, os.getpid(), self.count))
+        os.makedirs(d, exist_ok=True)
+        self.stack.callback(lambda: os.path.isdir(d) and not os.path.ismount(d) and os.rmdir(d))
+        return d
+
+    def mount(self, source, where, fstype=None, options=None):
+        args = ["mount"]
+        if fstype:
+            args += ["-t", fstype]
+        if options:
+            args += ["-o", options]
+        r = run_quiet(args + [source, where])
+        if r.returncode != 0:
+            raise OSError("mount %s: %s" % (source, r.stderr.strip()))
+        self.stack.callback(self.unmount, where)
+        return where
+
+    def unmount(self, where):
+        for _ in range(5):
+            r = run_quiet(["umount", "-R", where])
+            if r.returncode == 0 or not os.path.ismount(where):
+                return
+            time.sleep(1)
+        self.log("could not unmount %s: %s" % (where, r.stderr.strip()))
+
+    def mapping(self, name, table):
+        r = run_quiet(["dmsetup", "create", name, "--readonly"], input=table)
+        if r.returncode != 0:
+            raise OSError("dmsetup: %s" % r.stderr.strip())
+        self.stack.callback(lambda: run_quiet(["dmsetup", "remove", "--retry", name]))
+        run_quiet(["udevadm", "settle"])
+        return "/dev/mapper/" + name
+
+
+def walk_files(top):
+    for dirpath, _dirs, files in os.walk(top):
+        for name in files:
+            full = os.path.join(dirpath, name)
+            yield os.path.relpath(full, top), full
+
+
+class StockSource:
+    """the stock os still on a disk: modem_a (fat) has the dsp firmware,
+    vendor_a (erofs, a logical partition inside super) the gpu and video
+    firmware."""
+
+    kind = "stock"
+
+    def __init__(self, disk):
+        self.disk = disk
+        self.id = "stock:" + disk
+        self.description = "stock system on " + disk
+        self.notes = []
+
+    def files(self, mounts):
+        found = {}
+        for slot in ("_a", "_b"):
+            modem = partition_path(self.disk, "modem" + slot)
+            if not modem:
+                continue
+            try:
+                where = mounts.mount(modem, mounts.tempdir("modem"), "vfat", "ro")
+            except OSError as e:
+                self.notes.append(str(e))
+                continue
+            image = os.path.join(where, "image")
+            for rel, full in walk_files(image):
+                if re.match(r"^(adsp|cdsp)[^/]*$|^[^/]+\.jsn$|^kiwi/", rel):
+                    found.setdefault(rel, full)
+            if "adsp.mdt" in found:
+                break
+        super_part = partition_path(self.disk, "super")
+        try:
+            parts = lp_partitions(super_part) if super_part else {}
+        except (OSError, ValueError, struct.error) as e:
+            self.notes.append(str(e))
+            parts = {}
+        for slot in ("_a", "_b"):
+            extents = parts.get("vendor" + slot)
+            if not extents or not sum(n for n, _, _ in extents):
+                continue
+            table, at = "", 0
+            for sectors, kind, start in extents:
+                table += "%d %d %s\n" % (at, sectors, "linear %s %d" % (super_part, start) if kind == 0 else "zero")
+                at += sectors
+            try:
+                dev = mounts.mapping("gbi-vendor%s-%d" % (slot, os.getpid()), table)
+                where = mounts.mount(dev, mounts.tempdir("vendor"), "erofs", "ro")
+            except OSError as e:
+                self.notes.append(str(e))
+                continue
+            for name in ("gen70500_zap.mbn", "vpu30_4v.mbn", "wlan_pci_subsys_bdf_map.ini"):
+                full = os.path.join(where, "firmware", name)
+                if os.path.isfile(full):
+                    found.setdefault(name, full)
+            if "gen70500_zap.mbn" in found:
+                break
+        return found
+
+
+class InstalledSource:
+    """an earlier install on a disk: the firmware directory in its root."""
+
+    kind = "installed"
+
+    def __init__(self, disk):
+        self.disk = disk
+        self.id = "installed:" + disk
+        self.description = "current install on " + disk
+        self.notes = []
+
+    def files(self, mounts):
+        root = partition_path(self.disk, "root")
+        if not root:
+            self.notes.append("no root partition on %s" % self.disk)
+            return {}
+        if any(luks_root(d) for d in lsblk(self.disk)):
+            # reading it would take that install's passphrase, which nobody is asked for here
+            self.notes.append("the install on %s is encrypted, so its firmware can't be read. on that system, "
+                              "quartz-install firmware bundle --source dir:/ makes a bundle that can be used instead" % self.disk)
+            return {}
+        try:
+            where = mounts.mount(root, mounts.tempdir("oldroot"), None, "ro,subvol=root")
+        except OSError as e:
+            self.notes.append(str(e))
+            return {}
+        return dict(walk_files(os.path.join(where, "usr/lib/firmware", FW_SUBDIR)))
+
+
+class DirSource:
+    """a firmware directory of a running system. used by `firmware bundle`."""
+
+    kind = "dir"
+
+    def __init__(self, root):
+        self.root = root
+        self.id = "dir:" + root
+        self.description = "firmware in " + root
+        self.notes = []
+
+    def files(self, mounts):
+        return dict(walk_files(os.path.join(self.root, "usr/lib/firmware", FW_SUBDIR)))
+
+
+class BundleSource:
+    """a tar file made by `quartz-install firmware bundle`: paths relative
+    to /usr/lib/firmware."""
+
+    kind = "bundle"
+
+    def __init__(self, path):
+        self.path = path
+        self.id = "bundle:" + path
+        self.description = "firmware bundle " + os.path.basename(path)
+        self.notes = []
+
+    def members(self):
+        with tarfile.open(self.path) as tar:
+            for member in tar:
+                # only plain files under the board's firmware directory are
+                # taken from a bundle, whatever else it holds
+                if member.isfile() and member.name.startswith(FW_SUBDIR + "/") and ".." not in member.name.split("/"):
+                    yield member.name[len(FW_SUBDIR) + 1:]
+
+    def files(self, mounts):
+        try:
+            return {name: None for name in self.members()}
+        except (OSError, tarfile.TarError) as e:
+            self.notes.append("%s: %s" % (self.path, e))
+            return {}
+
+    def extract(self, staging):
+        with tarfile.open(self.path) as tar:
+            for member in tar:
+                if member.isfile() and member.name.startswith(FW_SUBDIR + "/") and ".." not in member.name.split("/"):
+                    dest = os.path.join(staging, member.name)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with tar.extractfile(member) as src, open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out)
+
+
+def source_from_id(source_id):
+    kind, _, arg = source_id.partition(":")
+    if kind == "stock" and arg:
+        return StockSource(arg)
+    if kind == "installed" and arg:
+        return InstalledSource(arg)
+    if kind == "bundle" and arg:
+        return BundleSource(arg)
+    if kind == "dir" and arg:
+        return DirSource(arg)
+    return None
+
+
+def harvest(source, staging, log):
+    """copies a source's firmware into staging/<FW_SUBDIR>. returns the parts
+    that are missing. nothing outside staging is written."""
+    dest = os.path.join(staging, FW_SUBDIR)
+    mounts = Mounts(log)
+    try:
+        files = source.files(mounts)
+        for note in source.notes:
+            log(note)
+        if isinstance(source, BundleSource):
+            source.extract(staging)
+        else:
+            for rel, full in sorted(files.items()):
+                target = os.path.join(dest, rel)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(full, target)
+    finally:
+        mounts.close()
+    log("%d firmware files from %s" % (len(files), source.description))
+    return firmware_missing(files), len(files)
+
+
+def write_bundle(staging, output):
+    tmp = output + ".part"
+    with tarfile.open(tmp, "w") as tar:
+        for rel, full in sorted(walk_files(staging)):
+            info = tar.gettarinfo(full, arcname=rel)
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mode = 0o644
+            with open(full, "rb") as f:
+                tar.addfile(info, f)
+    with open(tmp, "rb") as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, output)
+
+
+def find_bundles():
+    """bundle files on the stick: one the owner put in the store's firmware
+    directory, and the one inside each backup."""
+    paths = []
+    store = open_store()
+    if store:
+        for pattern_dir in [os.path.join(store, "firmware")] + sorted(
+                os.path.join(store, "backups", d) for d in list_dir(os.path.join(store, "backups")) if not d.endswith(".partial")):
+            for name in list_dir(pattern_dir):
+                if re.match(r"^quartz-firmware.*\.tar$", name):
+                    paths.append(os.path.join(pattern_dir, name))
+    return paths
+
+
+def list_dir(path):
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
+def firmware_sources(disks):
+    data = fixture_json("firmware-sources.json")
+    if data is not None:
+        return data
+    sources = []
+    for d in disks:
+        if d["contents"] == "stock":
+            sources.append(StockSource(d["path"]))
+        elif d["contents"] == "quartz" and not d["encrypted"]:
+            # an encrypted install can't be read without its passphrase
+            sources.append(InstalledSource(d["path"]))
+    sources += [BundleSource(p) for p in find_bundles()]
+    out = []
+    for s in sources:
+        entry = {"id": s.id, "description": s.description}
+        if os.geteuid() != 0 and s.kind != "bundle":
+            entry.update(complete=False, missing=["not-checked"])
+        else:
+            mounts = Mounts()
+            try:
+                files = s.files(mounts)
+            finally:
+                mounts.close()
+            if not files and s.kind == "installed":
+                # an install that never had the firmware is no source at all
+                continue
+            missing = firmware_missing(files)
+            entry.update(complete=not missing, missing=missing)
+        out.append(entry)
+    order = {"stock": 0, "installed": 1, "bundle": 2}
+    return sorted(out, key=lambda e: (not e["complete"], order[e["id"].split(":")[0]]))
+
+
+def make_wifi_board(root, log):
+    """the wifi card has no entry of its own in linux-firmware's board-2.bin.
+    hp's map file says it's board 0x112 and every 0x112 card in board-2.bin
+    carries the same calibration, so lenovo's entry is used
+    (tools/install-firmware.sh, the community repository's docs/FIRMWARE.md)."""
+    tool = data_file("ath12k-board2.py")
+    src = os.path.join(root, "usr/lib/firmware/ath12k/WCN7850/hw2.0")
+    out = os.path.join(root, "usr/lib/firmware/updates/ath12k/WCN7850/hw2.0")
+    if not tool:
+        log("the board file tool isn't here, no wifi board file made")
+        return False
+    with tempfile.NamedTemporaryFile(dir=RUN_DIR if os.path.isdir(RUN_DIR) else None) as tmp:
+        for name, cmd in (("board-2.bin", ["cat"]), ("board-2.bin.xz", ["xz", "-dc"]), ("board-2.bin.zst", ["zstd", "-dcq"])):
+            if os.path.exists(os.path.join(src, name)):
+                r = subprocess.run(cmd + [os.path.join(src, name)], stdout=tmp)
+                break
+        else:
+            log("no ath12k board-2.bin under %s, no wifi board file made" % src)
+            return False
+        tmp.flush()
+        os.makedirs(out, exist_ok=True)
+        r = run_quiet([sys.executable, "-I", tool, tmp.name,
+                       "bus=pci,vendor=17cb,device=1107,subsystem-vendor=17aa,subsystem-device=e0e9,qmi-chip-id=2,qmi-board-id=255",
+                       os.path.join(out, "board.bin")])
+    ok = r.returncode == 0 and os.path.exists(os.path.join(out, "board.bin")) and os.path.getsize(os.path.join(out, "board.bin")) > 0
+    log("wifi board file written" if ok else "the wifi board entry wasn't found in board-2.bin: %s" % r.stderr.strip())
+    return ok
+
+
+def install_firmware(staging, root, log):
+    count = 0
+    for rel, full in walk_files(staging):
+        dest = os.path.join(root, "usr/lib/firmware", rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(full, dest)
+        os.chmod(dest, 0o644)
+        count += 1
+    log("%d firmware files installed" % count)
+    return count
+
+
+# probe
+
+def network_state():
+    data = fixture_json("network.json")
+    if data is not None:
+        return data
+    interfaces = []
+    r = run_quiet(["ip", "-j", "addr"])
+    for link in json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else []:
+        name = link.get("ifname", "")
+        if link.get("link_type") == "loopback":
+            continue
+        if os.path.isdir("/sys/class/net/%s/wireless" % name):
+            kind = "wifi"
+        elif link.get("link_type") == "ether" and not os.path.isdir("/sys/class/net/%s/bridge" % name):
+            kind = "ethernet"
+        else:
+            kind = "other"
+        interfaces.append({
+            "name": name, "type": kind,
+            "state": "up" if link.get("operstate") == "UP" else "down",
+            "addresses": [a["local"] for a in link.get("addr_info", []) if a.get("scope") == "global"],
+        })
+    r = run_quiet(["ip", "-j", "route", "show", "default"])
+    online = r.returncode == 0 and bool(json.loads(r.stdout or "[]"))
+    return {"online": online, "interfaces": interfaces}
+
+
+def machine_info():
+    data = fixture_json("machine.json")
+    if data is not None:
+        return data
+    model, compatible = "", ""
+    with contextlib.suppress(OSError):
+        with open("/sys/firmware/devicetree/base/model") as f:
+            model = f.read().strip("\0\n")
+    with contextlib.suppress(OSError):
+        with open("/sys/firmware/devicetree/base/compatible") as f:
+            compatible = f.read()
+    if not model:
+        with contextlib.suppress(OSError):
+            with open("/sys/class/dmi/id/product_name") as f:
+                model = f.read().strip()
+    return {"model": model, "is_quartz": "google,quartz" in compatible.split("\0")}
+
+
+def default_disk(disks):
+    usable = [d for d in disks if not d["is_install_media"] and not d["removable"]]
+    usable.sort(key=lambda d: (d["transport"] != "nvme", d["path"]))
+    return usable[0]["path"] if usable else None
+
+
+def probe():
+    disks = disk_list()
+    return {
+        "disks": disks,
+        "firmware_sources": firmware_sources(disks),
+        "network": network_state(),
+        "defaults": {"disk": default_disk(disks), "timezone": "UTC", "locale": "en_US.UTF-8",
+                     "keymap": "us", "hostname": "quartz"},
+        "machine": machine_info(),
+        "payload": payload_info(),
+        "backup": backup_info(),
+    }
+
+
+# answers
+
+def validate(answers, disks, lists, check_disk=True, passphrase=None):
+    errors = []
+
+    def err(field, message):
+        errors.append({"field": field, "message": message})
+
+    if not isinstance(answers, dict):
+        return [{"field": "", "message": "the answers file isn't a json object"}]
+    for key in sorted(ANSWER_KEYS - set(answers)):
+        err(key, "missing")
+    for key in sorted(set(answers) - ANSWER_KEYS):
+        err(key, "unknown key")
+
+    def text(field, value):
+        if isinstance(value, str):
+            return True
+        err(field, "has to be a string")
+        return False
+
+    if "disk" in answers and text("disk", answers["disk"]) and check_disk:
+        match = [d for d in disks if d["path"] == answers["disk"]]
+        if not match:
+            err("disk", "no such disk")
+        elif match[0]["is_install_media"]:
+            err("disk", "that's the install media")
+    if "confirm_erase" in answers and not isinstance(answers["confirm_erase"], bool):
+        err("confirm_erase", "has to be true or false")
+    if "hostname" in answers and text("hostname", answers["hostname"]) and not HOST_RE.match(answers["hostname"]):
+        err("hostname", "1 to 63 characters from a-z, 0-9 and -, not starting or ending with -")
+    for key in ("timezone", "locale", "keymap"):
+        if key in answers and text(key, answers[key]) and answers[key] not in lists[key + "s"]:
+            err(key, "not a known %s" % key)
+    if "backup" in answers and answers["backup"] not in ("none", "required", "full"):
+        err("backup", "has to be none, required or full")
+    if "speaker_profile" in answers and answers["speaker_profile"] not in ("quiet", "loud"):
+        err("speaker_profile", "has to be quiet or loud")
+    if "encrypt" in answers and not isinstance(answers["encrypt"], bool):
+        err("encrypt", "has to be true or false")
+    elif answers.get("encrypt"):
+        # the passphrase isn't in the answers. it comes in on standard input.
+        if not passphrase:
+            err("passphrase", "the disk is to be encrypted and no passphrase was given")
+        elif len(passphrase.encode(errors="surrogateescape")) > PASSPHRASE_MAX_BYTES:
+            err("passphrase", "at most %d bytes" % PASSPHRASE_MAX_BYTES)
+        elif not passphrase.isprintable():
+            err("passphrase", "printable characters only: it has to be typed at every start")
+
+    def check_hash(field, value):
+        if not isinstance(value, str) or not HASH_RE.fullmatch(value):
+            err(field, "has to be a sha512 crypt string ($6$...)")
+
+    user = answers.get("user")
+    if "user" in answers:
+        if not isinstance(user, dict):
+            err("user", "has to be an object")
+            user = None
+        else:
+            for key in sorted(USER_KEYS - set(user)):
+                err("user." + key, "missing")
+            for key in sorted(set(user) - USER_KEYS):
+                err("user." + key, "unknown key")
+            name = user.get("name")
+            if "name" in user and text("user.name", name):
+                if not USER_RE.match(name):
+                    err("user.name", "lowercase letters, digits, _ and -, starting with a letter or _, at most 32 characters")
+                elif name in RESERVED_USERS or name.startswith("systemd-"):
+                    err("user.name", "that name is taken by the system")
+            full = user.get("fullname")
+            if "fullname" in user and text("user.fullname", full):
+                if len(full) > 100 or re.search(r"[:,\x00-\x1f\x7f]", full):
+                    err("user.fullname", "at most 100 characters, without : or ,")
+            if "password_hash" in user:
+                check_hash("user.password_hash", user["password_hash"])
+            if "admin" in user and not isinstance(user["admin"], bool):
+                err("user.admin", "has to be true or false")
+    if "root_password_hash" in answers and answers["root_password_hash"] is not None:
+        check_hash("root_password_hash", answers["root_password_hash"])
+    if user and user.get("admin") is False and "root_password_hash" in answers and answers["root_password_hash"] is None:
+        err("user.admin", "with no root password the user has to be an administrator")
+
+    source = answers.get("firmware_source")
+    if "firmware_source" in answers and text("firmware_source", source) and source != "none":
+        kind, _, arg = source.partition(":")
+        if kind not in ("stock", "installed", "bundle") or not arg:
+            err("firmware_source", "has to be none or an id from probe")
+        elif check_disk:
+            if kind == "bundle":
+                if not fixture_dir() and not os.path.isfile(arg):
+                    err("firmware_source", "no such bundle file")
+            elif not any(d["path"] == arg for d in disks):
+                err("firmware_source", "no such disk")
+    return errors
+
+
+def load_answers(path):
+    try:
+        with open(path) as f:
+            return json.load(f), None
+    except OSError as e:
+        return None, "can't read %s: %s" % (path, e.strerror)
+    except ValueError as e:
+        return None, "%s isn't json: %s" % (path, e)
+
+
+def read_passphrase(answers):
+    """the passphrase for an encrypted install: standard input up to its end,
+    less one closing newline. it's never an argument and never in the answers
+    file, so it can't show in a process list or be left on a disk. returns
+    None when the answers don't ask for encryption, without reading anything."""
+    if not isinstance(answers, dict) or answers.get("encrypt") is not True:
+        return None
+    if sys.stdin.isatty():
+        # someone running it by hand: don't echo it
+        return getpass.getpass("passphrase for the disk: ")
+    # bytes that aren't utf-8 come through as they are, for validate to refuse
+    text = sys.stdin.buffer.read(PASSPHRASE_MAX_BYTES * 2).decode(errors="surrogateescape")
+    return text[:-1] if text.endswith("\n") else text
+
+
+# run
+
+class Job:
+    """a run that reports as json lines: steps, progress, log, then done or error."""
+
+    steps = []
+    dry_run = False
+
+    def __init__(self):
+        self.log_file = None
+        self.percent = 0
+        self.step = None
+        self.step_base = 0
+        self.step_share = 0
+        self.disk_changed = False
+        self.warnings = []
+        self.child = None
+        self.mounts = Mounts(self.log)
+        self.device = None
+        self.target_is_file = False
+        self.done_extra = {}
+
+    def open_log(self):
+        paths = [os.environ.get("QUARTZ_INSTALL_LOG")] if self.dry_run or os.environ.get("QUARTZ_INSTALL_LOG") else [LOG_PATH]
+        for path in paths:
+            if not path:
+                continue
+            with contextlib.suppress(OSError):
+                self.log_file = open(path, "a")
+                self.log_file.write("\n== quartz-install run, %s ==\n" % time.strftime("%Y-%m-%d %H:%M:%S %z"))
+                return
+
+    def emit(self, event):
+        line = mask(json.dumps(event, ensure_ascii=False))
+        print(line, flush=True)
+        if self.log_file:
+            if event["type"] == "log":
+                self.log_file.write(mask(event["message"]) + "\n")
+            else:
+                self.log_file.write(line + "\n")
+            self.log_file.flush()
+
+    def log(self, message):
+        for line in str(message).splitlines() or [""]:
+            self.emit({"type": "log", "message": line.rstrip()})
+
+    def progress(self, fraction, message):
+        percent = int(self.step_base + self.step_share * max(0.0, min(1.0, fraction)))
+        self.percent = max(self.percent, min(percent, 100))
+        self.emit({"type": "progress", "percent": self.percent, "message": message})
+
+    def cmd(self, args, input=None, check=True, on_output=None, env=None):
+        """runs a command with its output going to the log, line by line."""
+        self.log("$ " + " ".join(args))
+        self.child = subprocess.Popen(args, stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        try:
+            if input is not None:
+                self.child.stdin.write(input.encode())
+                self.child.stdin.close()
+            buf = b""
+            while True:
+                chunk = self.child.stdout.read1(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                # rsync and mkfs redraw one line with carriage returns
+                *lines, buf = re.split(rb"[\r\n]", buf)
+                for raw in lines:
+                    line = raw.decode(errors="replace").rstrip()
+                    if not line:
+                        continue
+                    if on_output and on_output(line):
+                        continue
+                    self.log(line)
+            if buf.strip():
+                self.log(buf.decode(errors="replace").strip())
+            status = self.child.wait()
+        finally:
+            if self.child.poll() is None:
+                self.child.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.child.wait(10)
+                if self.child.poll() is None:
+                    self.child.kill()
+            self.child = None
+        if check and status != 0:
+            raise Failed("step-failed", "%s: %s exited with status %d" % (self.step, args[0], status))
+        return status
+
+    def resolve_target(self):
+        path = self.target_arg
+        if not path:
+            return self.disk_arg
+        real = os.path.realpath(path)
+        if os.path.isfile(real):
+            self.target_is_file = True
+            r = run_quiet(["losetup", "--find", "--show", "--partscan", real])
+            if r.returncode != 0:
+                raise Refused("target-refused", "can't attach %s: %s" % (path, r.stderr.strip()))
+            device = r.stdout.strip()
+            self.mounts.stack.callback(lambda: run_quiet(["losetup", "-d", device]))
+            self.log("%s attached as %s" % (path, device))
+            return device
+        if re.match(r"^/dev/loop\d+$", real):
+            return real
+        # --target is for tests. a real disk only ever comes from the answers,
+        # where the front end showed it to the user first.
+        raise Refused("target-refused", "%s is neither an image file nor a loop device" % path)
+
+    def quartz_only(self):
+        """the boot images, the devicetree and the partition layout are this
+        board's. on anything else an install or a restore would only destroy a
+        disk, so there is no way to ask for it. the one way past is a target
+        that is an image file, which tests use and which can't be a disk."""
+        if self.target_is_file:
+            return
+        machine = machine_info()
+        if not machine["is_quartz"]:
+            raise Refused("not-quartz", "this isn't an hp googlebook 14 (%s). nothing was changed" % (
+                "it is: " + machine["model"] if machine["model"] else "its devicetree doesn't say google,quartz"))
+
+    def usable_disk(self):
+        """the checks every job that writes a disk makes first."""
+        if os.geteuid() != 0:
+            raise Refused("not-root", "this has to run as root")
+        self.device = self.resolve_target()
+        self.quartz_only()
+        nodes = lsblk(self.device)
+        if not nodes:
+            raise Refused("disk-not-found", "%s isn't a disk" % self.device)
+        if holds_install_media(nodes[0]):
+            raise Refused("disk-is-install-media", "%s is the disk this system runs from" % self.device)
+        if is_mounted(nodes[0]):
+            raise Refused("disk-mounted", "something on %s is mounted" % self.device)
+        return nodes[0]
+
+    def run(self):
+        self.open_log()
+        fail_at = os.environ.get("QUARTZ_INSTALL_DRY_RUN_FAIL") if self.dry_run else None
+        status = 0
+        try:
+            total_share = sum(s for _, _, s in self.steps)
+            base = 0
+            for index, (step_id, title, share) in enumerate(self.steps, 1):
+                self.step = step_id
+                self.step_base = base * 100 / total_share
+                self.step_share = share * 100 / total_share
+                self.emit({"type": "step", "index": index, "total": len(self.steps), "id": step_id, "title": title})
+                if self.dry_run and step_id != "check":
+                    time.sleep(dry_delay())
+                    if step_id not in ("check", "firmware-harvest", "backup"):
+                        self.disk_changed = True
+                if fail_at == step_id:
+                    raise Failed("step-failed", "%s: made to fail by QUARTZ_INSTALL_DRY_RUN_FAIL" % step_id)
+                getattr(self, "step_" + step_id.replace("-", "_"))()
+                base += share
+            self.percent = 100
+            self.emit(dict({"type": "done", "reboot_needed": True, "warnings": self.warnings}, **self.done_extra))
+        except Refused as e:
+            self.emit({"type": "error", "id": e.error_id, "message": str(e), "disk_changed": False})
+            status = 2
+        except Failed as e:
+            self.emit({"type": "error", "id": e.error_id, "message": str(e), "disk_changed": self.disk_changed})
+            status = 1
+        except Cancelled:
+            self.emit({"type": "error", "id": "cancelled", "message": "stopped during: %s" % self.step, "disk_changed": self.disk_changed})
+            status = 130
+        except Exception as e:
+            self.emit({"type": "error", "id": "step-failed", "message": "%s: %s: %s" % (self.step, type(e).__name__, e),
+                       "disk_changed": self.disk_changed})
+            status = 1
+        finally:
+            # a signal during cleanup would leave things mounted
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            self.mounts.close()
+        return status
+
+
+
+class Installer(Job):
+    steps = STEPS
+
+    def __init__(self, answers, target, dry_run, passphrase=None):
+        super().__init__()
+        self.answers = answers
+        self.passphrase = passphrase
+        self.target_arg = target
+        self.disk_arg = answers.get("disk") if isinstance(answers, dict) else None
+        self.dry_run = dry_run
+        self.staging = os.path.join(RUN_DIR, "firmware")
+        self.stock_staging = os.path.join(RUN_DIR, "firmware-stock")
+        self.root = os.path.join(RUN_DIR, "target")
+        self.fw_missing = list(FW_PARTS)
+        self.stock_missing = list(FW_PARTS)
+
+    def in_target(self, args, **kw):
+        return self.cmd(["chroot", self.root] + args, **kw)
+
+    def write(self, rel, content, mode=0o644):
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+
+    # the steps. each one is a method named after its id.
+
+    def step_check(self):
+        a = self.answers
+        lists = get_lists()
+        errors = validate(a, disk_list(), lists, check_disk=not self.target_arg, passphrase=self.passphrase)
+        if errors:
+            raise Refused("invalid-answers", "; ".join("%s: %s" % (e["field"], e["message"]) for e in errors))
+        if a["confirm_erase"] is not True:
+            raise Refused("not-confirmed", "confirm_erase isn't true")
+        self.progress(0.2, "answers are valid")
+        self.source_id = a["firmware_source"]
+        if self.dry_run and fixture_dir():
+            # so a front end can be shown the refusal with the workstation fixture
+            self.quartz_only()
+        if self.dry_run:
+            self.log("dry run: nothing is written")
+            return
+        node = self.usable_disk()
+        # --target stands in for the answers' disk everywhere, the firmware source included
+        kind, _, arg = self.source_id.partition(":")
+        if self.target_arg and kind in ("stock", "installed") and arg == a["disk"]:
+            self.source_id = "%s:%s" % (kind, self.device)
+        if a["backup"] != "none":
+            if classify(node) != "stock":
+                raise Refused("backup-not-possible", "%s doesn't hold the stock system, so there's nothing to back up. "
+                              "set backup to none" % self.device)
+            self.store = open_store()
+            if not self.store:
+                raise Refused("backup-store-missing", "this stick has no backup store")
+            store, _ = store_info()
+            estimate = [l for l in backup_levels(node, store["free_bytes"]) if l["id"] == a["backup"]][0]
+            if not estimate["fits"]:
+                raise Refused("backup-too-big", "the %s backup can need up to %d MiB and the stick has %d MiB free" % (
+                    a["backup"], estimate["estimate_bytes"] // MIB, store["free_bytes"] // MIB))
+        size = int(node.get("size") or 0)
+        if size < MIN_DISK_BYTES:
+            raise Refused("disk-too-small", "%s has %d MiB, at least %d are needed" % (self.device, size // MIB, MIN_DISK_BYTES // MIB))
+        self.progress(0.5, "%s, %d GB" % (self.device, size // 10 ** 9))
+
+        if a["backup"] != "none":
+            tools_extra = ["zstd", "resize2fs"]
+        else:
+            tools_extra = []
+        tools = tools_extra + ["sfdisk", "wipefs", "mkfs.ext4", "mkfs.btrfs", "btrfs", "rsync", "mount", "umount", "chroot", "udevadm", "partx"]
+        if a["firmware_source"].startswith("stock:"):
+            tools.append("dmsetup")
+        if a["encrypt"]:
+            tools.append("cryptsetup")
+        missing = [t for t in tools if not shutil.which(t)]
+        if missing:
+            raise Refused("tool-missing", "not installed here: " + " ".join(missing))
+        self.media = find_media()
+        self.payload = os.path.join(self.media or "", "payload/rootfs.squashfs")
+        if not self.media or not os.path.isfile(self.payload):
+            raise Refused("payload-missing", "the system image wasn't found. is the install stick still plugged in? "
+                          "unplug it, plug it back in and try again")
+        if not data_file("vbmeta.img"):
+            raise Refused("payload-missing", "vbmeta.img isn't on this system")
+        self.progress(1, "system image found")
+
+    def step_firmware_harvest(self):
+        source_id = self.source_id
+        if source_id == "none":
+            self.progress(1, "no firmware source chosen")
+            return
+        if self.dry_run:
+            self.fw_missing = []
+            self.progress(1, "would copy firmware from " + source_id)
+            return
+        source = source_from_id(source_id)
+        shutil.rmtree(self.staging, ignore_errors=True)
+        os.makedirs(self.staging)
+        self.progress(0.1, "reading " + source.description)
+        try:
+            missing, count = harvest(source, self.staging, self.log)
+        except (OSError, ValueError, tarfile.TarError) as e:
+            raise Failed("harvest-failed", "could not read the firmware from %s: %s" % (source.description, e))
+        if not count:
+            raise Failed("harvest-failed", "no firmware found in %s%s. nothing was changed on the disk. "
+                         "pick another source, or none to install without it" % (
+                             source.description, "".join(" (%s)" % note for note in source.notes[:1])))
+        self.fw_missing = missing
+        if missing:
+            self.log("this source lacks: " + " ".join(missing))
+        self.progress(0.7, "%d firmware files collected" % count)
+        # the copy in ram is gone if the machine loses power between erasing
+        # the disk and the end of the install. a second copy on the stick
+        # means the stock firmware survives that.
+        if source.kind != "bundle" and self.answers["backup"] == "none":
+            self.save_bundle_on_stick()
+        self.progress(1, "firmware collected")
+
+    def save_bundle_on_stick(self):
+        try:
+            store = open_store(write=True, log=self.log)
+            if not store:
+                raise OSError("the stick has no store partition")
+            os.makedirs(os.path.join(store, "firmware"), exist_ok=True)
+            write_bundle(self.staging, os.path.join(store, "firmware", BUNDLE_NAME))
+            settle_store(store)
+            self.log("firmware bundle saved on the stick as firmware/%s" % BUNDLE_NAME)
+        except OSError as e:
+            self.warnings.append("No copy of the device firmware could be saved on the stick (%s)." % e)
+
+    def step_backup(self):
+        level = self.answers["backup"]
+        if level == "none":
+            return self.progress(1, "no backup chosen")
+        if self.dry_run:
+            for i in range(1, 11):
+                time.sleep(dry_delay() / 5)
+                self.progress(i / 10, "%s, %d of 1600 MiB" % ("backing up" if i <= 6 else "checking the backup", i * 160))
+            return
+        # the firmware files go into the backup as a bundle, so the backup is
+        # also a firmware source for a later reinstall
+        stock_id = "stock:" + self.device
+        staging, missing = self.staging, self.fw_missing
+        if self.source_id != stock_id:
+            staging, missing = self.stock_staging, list(FW_PARTS)
+            shutil.rmtree(staging, ignore_errors=True)
+            os.makedirs(staging)
+            try:
+                missing, _ = harvest(source_from_id(stock_id), staging, self.log)
+            except (OSError, ValueError) as e:
+                self.log("no firmware bundle in the backup: %s" % e)
+
+        def on_fraction(fraction, done, total):
+            self.progress(fraction, "%s, %d of %d MiB" % ("backing up" if fraction < 0.6 else "checking the backup", done // MIB, total // MIB))
+
+        try:
+            store = open_store(write=True, log=self.log)
+            if not store:
+                raise OSError("the store on the stick can't be opened for writing")
+            manifest = make_backup(self.device, level, store, staging, missing, on_fraction, self.log)
+            settle_store(store)
+        except (OSError, ValueError, struct.error) as e:
+            # the partition step comes after this one, so the disk is as it was
+            raise Failed("backup-failed", "the backup failed, nothing on the disk was changed: %s" % e)
+        finally:
+            shutil.rmtree(self.stock_staging, ignore_errors=True)
+        self.done_extra["backup_id"] = manifest["id"]
+        self.progress(1, "backup %s written and checked" % manifest["id"])
+
+    def step_partition(self):
+        if self.dry_run:
+            return self.progress(1, "would write a new partition table")
+        self.disk_changed = True
+        script = "label: gpt\n"
+        for name, mib, kind, attrs in PARTITIONS:
+            script += "%stype=%s, name=\"%s\"%s\n" % ("size=%dMiB, " % mib if mib else "", kind, name,
+                                                     ', attrs="%s"' % attrs if attrs else "")
+        self.cmd(["sfdisk", "--wipe", "always", "--wipe-partitions", "always", self.device], input=script)
+        self.cmd(["partx", "-u", self.device], check=False)
+        self.cmd(["udevadm", "settle"], check=False)
+        self.parts = {}
+        for _ in range(10):
+            self.parts = {name: partition_path(self.device, name) for name, *_ in PARTITIONS}
+            if all(p and os.path.exists(p) for p in self.parts.values()):
+                break
+            time.sleep(1)
+        else:
+            raise Failed("step-failed", "partition: the new partitions didn't appear on %s" % self.device)
+        self.progress(0.7, "partition table written")
+        # whatever was at these offsets before is still there. old android
+        # boot images or a recovery request in misc mustn't be read as valid.
+        for name, mib, *_ in PARTITIONS[:6]:
+            with open(self.parts[name], "r+b") as f:
+                f.write(bytes(mib * MIB))
+                f.flush()
+                os.fsync(f.fileno())
+        self.progress(1, "boot partitions cleared")
+
+    def step_format(self):
+        if self.dry_run:
+            return self.progress(1, "would encrypt the root partition and make the filesystems" if self.answers["encrypt"]
+                                 else "would make the filesystems")
+        self.cmd(["mkfs.ext4", "-q", "-F", "-L", "boot", self.parts["boot"]])
+        self.progress(0.3, "/boot formatted")
+        root = self.parts["root"]
+        self.luks_uuid = None
+        if self.answers["encrypt"]:
+            root = self.encrypt_root()
+            self.progress(0.6, "root partition encrypted")
+        self.cmd(["mkfs.btrfs", "-q", "-f", "-L", "fedora", root])
+        top = self.mounts.tempdir("btrfs-top")
+        self.cmd(["mount", root, top])
+        try:
+            self.cmd(["btrfs", "subvolume", "create", os.path.join(top, "root")])
+            self.cmd(["btrfs", "subvolume", "create", os.path.join(top, "home")])
+        finally:
+            self.cmd(["umount", top])
+        os.makedirs(self.root, exist_ok=True)
+        self.mounts.mount(root, self.root, "btrfs", "subvol=root,compress=zstd:1")
+        os.makedirs(os.path.join(self.root, "boot"), exist_ok=True)
+        os.makedirs(os.path.join(self.root, "home"), exist_ok=True)
+        self.mounts.mount(self.parts["boot"], os.path.join(self.root, "boot"), "ext4")
+        self.mounts.mount(root, os.path.join(self.root, "home"), "btrfs", "subvol=home,compress=zstd:1")
+        self.uuid = {"boot": blkid_uuid(self.parts["boot"]), "root": blkid_uuid(root)}
+        if not all(self.uuid.values()):
+            raise Failed("step-failed", "format: the new filesystems have no uuid")
+        self.progress(1, "filesystems made")
+
+    def encrypt_root(self):
+        """luks2 on the root partition, opened under the name the installed
+        system will use for it. returns the device the filesystem goes on.
+        /boot stays as it is: u-boot reads the kernels from it."""
+        part = self.parts["root"]
+        # the passphrase goes in on stdin as a key file, so it's taken byte for
+        # byte and is never an argument. the key derivation is timed on this
+        # machine, which is the one that will unlock it.
+        self.cmd(["cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--key-file", "-", part], input=self.passphrase)
+        self.luks_uuid = blkid_uuid(part)
+        if not self.luks_uuid:
+            raise Failed("step-failed", "format: the encrypted partition has no uuid")
+        name = "luks-" + self.luks_uuid
+        # the flag is kept in the luks header, so trim reaches the ssd however
+        # the partition gets opened later
+        self.cmd(["cryptsetup", "open", "--key-file", "-", "--allow-discards", "--persistent", part, name], input=self.passphrase)
+        self.mounts.stack.callback(self.close_luks, name)
+        self.cmd(["udevadm", "settle"], check=False)
+        return "/dev/mapper/" + name
+
+    def close_luks(self, name):
+        r = run_quiet(["cryptsetup", "close", name])
+        if r.returncode != 0:
+            self.log("could not close %s: %s" % (name, r.stderr.strip()))
+
+    def step_system(self):
+        if self.dry_run:
+            for i in range(1, 11):
+                time.sleep(dry_delay() / 5)
+                self.progress(i / 10, "copying, %d%%" % (i * 10))
+            return
+        src = self.mounts.tempdir("payload")
+        self.mounts.mount(self.payload, src, "squashfs", "ro,loop")
+
+        def on_output(line):
+            m = re.match(r"^\s*[\d,]+\s+(\d+)%", line)
+            if m:
+                self.progress(int(m.group(1)) / 100, "copying, %s%%" % m.group(1))
+            return bool(m)
+
+        # -x keeps the copy off anything mounted inside the image, -S keeps
+        # sparse files sparse. xattrs carry file capabilities.
+        self.cmd(["rsync", "-aHAXSx", "--numeric-ids", "--info=progress2", "--no-inc-recursive",
+                  src + "/", self.root + "/"], on_output=on_output)
+        self.mounts.unmount(src)
+        self.progress(1, "system copied")
+
+    def step_configure(self):
+        a = self.answers
+        if self.dry_run:
+            return self.progress(1, "would set hostname %s, user %s" % (a["hostname"], a["user"]["name"]))
+        self.write("etc/machine-id", uuid.uuid4().hex + "\n", 0o444)
+        opts = "compress=zstd:1"
+        self.write("etc/fstab", (
+            "UUID=%s / btrfs subvol=root,%s 0 0\n"
+            "UUID=%s /boot ext4 defaults 1 2\n"
+            "UUID=%s /home btrfs subvol=home,%s 0 0\n"
+        ) % (self.uuid["root"], opts, self.uuid["boot"], self.uuid["root"], opts))
+        if self.luks_uuid:
+            # the name and the options anaconda gives an encrypted fedora
+            self.write("etc/crypttab", "luks-%s UUID=%s none discard\n" % (self.luks_uuid, self.luks_uuid), 0o600)
+            self.write("etc/dracut.conf.d/50-quartz-luks.conf", LUKS_DRACUT_CONF)
+        self.write("etc/hostname", a["hostname"] + "\n")
+        localtime = os.path.join(self.root, "etc/localtime")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(localtime)
+        os.symlink("../usr/share/zoneinfo/" + a["timezone"], localtime)
+        self.write("etc/locale.conf", "LANG=%s\n" % a["locale"])
+        self.write_keymap(a["keymap"])
+        self.progress(0.3, "hostname, time zone, locale and keymap set")
+
+        self.enter_target()
+        user = a["user"]
+        add = ["useradd", "-m", "-c", user["fullname"]]
+        if user["admin"]:
+            add += ["-G", "wheel"]
+        self.in_target(add + [user["name"]])
+        # hashes go in on stdin so they never show up in a process list
+        accounts = "%s:%s\n" % (user["name"], user["password_hash"])
+        if a["root_password_hash"]:
+            accounts += "root:%s\n" % a["root_password_hash"]
+        self.in_target(["chpasswd", "-e"], input=accounts)
+        if not a["root_password_hash"]:
+            self.in_target(["usermod", "-L", "root"])
+        # plasma's first-run wizard starts before the login manager unless this
+        # file exists. it asks for a second account and puts the locale back to
+        # en_US, and everything it asks was already answered here.
+        if os.path.exists(os.path.join(self.root, "usr/lib/systemd/system/plasma-setup.service")):
+            self.write("etc/plasma-setup-done", "")
+        self.progress(0.6, "accounts made")
+
+        # quiet is what quartz-audio installs. the switch is the package's
+        # own tool: it only moves files, so it works in the chroot.
+        if a["speaker_profile"] == "loud":
+            self.in_target(["quartz-speaker-profile", "loud"])
+        self.progress(1, "configured")
+
+    def write_keymap(self, keymap):
+        # what localectl set-keymap would do on a running system: the console
+        # keymap, and the xkb layout systemd's table pairs with it
+        xkb = {"layout": keymap.split("-")[0], "model": "", "variant": "", "options": ""}
+        with contextlib.suppress(OSError):
+            with open(os.path.join(self.root, "usr/share/systemd/kbd-model-map")) as f:
+                for line in f:
+                    p = line.split()
+                    if len(p) >= 5 and p[0] == keymap:
+                        xkb = dict(zip(("layout", "model", "variant", "options"), ("" if v == "-" else v for v in p[1:5])))
+                        break
+        conf = "KEYMAP=%s\n" % keymap
+        for key in ("layout", "model", "variant", "options"):
+            if xkb[key]:
+                conf += "XKB%s=%s\n" % (key.upper(), xkb[key])
+        self.write("etc/vconsole.conf", conf)
+        section = 'Section "InputClass"\n        Identifier "system-keyboard"\n        MatchIsKeyboard "on"\n'
+        for key in ("layout", "model", "variant", "options"):
+            if xkb[key]:
+                section += '        Option "Xkb%s" "%s"\n' % (key.capitalize(), xkb[key])
+        self.write("etc/X11/xorg.conf.d/00-keyboard.conf", section + "EndSection\n")
+
+    def enter_target(self):
+        for name in ("proc", "sys", "dev"):
+            where = os.path.join(self.root, name)
+            self.cmd(["mount", "--rbind", "/" + name, where])
+            self.cmd(["mount", "--make-rslave", where])
+            self.mounts.stack.callback(self.mounts.unmount, where)
+        self.mounts.mount("tmpfs", os.path.join(self.root, "run"), "tmpfs")
+        self.mounts.mount("tmpfs", os.path.join(self.root, "tmp"), "tmpfs")
+
+    def leave_target(self):
+        for name in ("tmp", "run", "dev", "sys", "proc"):
+            self.mounts.unmount(os.path.join(self.root, name))
+
+    def step_firmware_install(self):
+        if self.dry_run:
+            return self.progress(1, "would install the collected firmware")
+        if self.answers["firmware_source"] != "none":
+            install_firmware(self.staging, self.root, self.log)
+        self.progress(0.6, "device firmware installed" if self.answers["firmware_source"] != "none" else "no device firmware to install")
+        if not make_wifi_board(self.root, self.log):
+            self.warnings.append("The wifi board file couldn't be made. Wifi won't work until it's added.")
+        self.progress(1, "wifi board file made")
+
+    def step_boot(self):
+        if self.dry_run:
+            time.sleep(dry_delay())
+            return self.progress(1, "would make the initramfs and write the boot partitions")
+        modules = os.path.join(self.root, "usr/lib/modules")
+        kernels = sorted(k for k in os.listdir(modules) if os.path.exists(os.path.join(modules, k, "vmlinuz")))
+        if not kernels:
+            raise Failed("step-failed", "boot: no kernel in the system image")
+        kver = kernels[-1]
+        with open(os.path.join(self.root, "etc/machine-id")) as f:
+            machine_id = f.read().strip()
+
+        # kernel-install takes the kernel options from here. without it, it
+        # would copy the install stick's own command line.
+        options = "root=UUID=%s ro rootflags=subvol=root" % self.uuid["root"]
+        if self.luks_uuid:
+            # the initramfs unlocks what's named here. the entries of later
+            # kernels get it too, since they're made from this file.
+            options += " rd.luks.uuid=luks-" + self.luks_uuid
+        if os.path.exists(os.path.join(self.root, "usr/bin/plymouth")):
+            # with a boot splash installed, boot the way fedora does. it isn't
+            # only looks: without these the splash runs as plain text and the
+            # kernel's messages scroll the passphrase prompt off the screen
+            options += " rhgb quiet"
+        self.write("etc/kernel/cmdline", options + "\n")
+        self.write("etc/sysconfig/kernel", "# written by quartz-install, the same two settings anaconda writes\n"
+                   "UPDATEDEFAULT=yes\nDEFAULTKERNEL=kernel-core\n")
+        # the first initramfs is made here, on the stick's system, where the
+        # device firmware isn't loaded and half the hardware has no driver
+        # bound. a hostonly one could miss something, so this one carries
+        # everything. the ones later kernel updates make are the usual kind.
+        # grub's tools keep the default entry in here and won't make the directory
+        os.makedirs(os.path.join(self.root, "boot/grub2"), mode=0o700, exist_ok=True)
+        override = "etc/dracut.conf.d/99-quartz-install.conf"
+        self.write(override, 'hostonly="no"\n')
+        self.progress(0.05, "making the initramfs for %s" % kver)
+        try:
+            self.in_target(["kernel-install", "add", kver, "/usr/lib/modules/%s/vmlinuz" % kver])
+        finally:
+            os.remove(os.path.join(self.root, override))
+        boot = os.path.join(self.root, "boot")
+        entry = os.path.join(boot, "loader/entries/%s-%s.conf" % (machine_id, kver))
+        if not os.path.exists(entry) or not os.path.exists(os.path.join(boot, "vmlinuz-" + kver)):
+            raise Failed("step-failed", "boot: kernel-install didn't make the boot entry for %s" % kver)
+        if not os.path.exists(os.path.join(boot, "initramfs-%s.img" % kver)):
+            raise Failed("step-failed", "boot: kernel-install didn't make the initramfs for %s" % kver)
+        self.set_default_entry(boot, "%s-%s" % (machine_id, kver))
+        self.progress(0.7, "boot entry made")
+
+        images = {"vbmeta": data_file("vbmeta.img")}
+        for name in BOOT_IMAGES:
+            images[name] = os.path.join(self.root, "usr/share/quartz-boot/%s.img" % name)
+            if not os.path.exists(images[name]):
+                raise Failed("step-failed", "boot: %s.img isn't in the system image (quartz-boot package)" % name)
+        for name, path in images.items():
+            self.write_image(path, self.parts[name + "_a"])
+        self.progress(0.8, "boot partitions written")
+
+        self.leave_target()
+        self.relabel()
+        self.progress(1, "boot set up")
+
+    def set_default_entry(self, boot, entry_id):
+        """u-boot reads saved_entry from grub's environment block. the kernel
+        package's install script normally sets it. if it didn't, write the
+        block here: 1024 bytes, padded with #."""
+        path = os.path.join(boot, "grub2/grubenv")
+        current = ""
+        with contextlib.suppress(OSError):
+            with open(path) as f:
+                current = f.read()
+        if re.search(r"^saved_entry=%s$" % re.escape(entry_id), current, re.M):
+            self.log("default boot entry: %s (set by kernel-install)" % entry_id)
+            return
+        lines = [l for l in current.splitlines() if l and not l.startswith("#") and not l.startswith("saved_entry=")]
+        text = "# GRUB Environment Block\n" + "".join(l + "\n" for l in ["saved_entry=" + entry_id] + lines)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text.ljust(1024, "#"))
+        os.chmod(path, 0o600)
+        self.log("default boot entry: %s" % entry_id)
+
+    def write_image(self, image, partition):
+        with open(image, "rb") as f:
+            data = f.read()
+        with open(partition, "r+b") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        with open(partition, "rb") as f:
+            if f.read(len(data)) != data:
+                raise Failed("step-failed", "boot: %s doesn't read back the way it was written" % partition)
+        self.log("%s written to %s" % (os.path.basename(image), partition))
+
+    def relabel(self):
+        # the image was built without selinux and rsync copied no labels, so
+        # label everything now rather than spend the first boot on it
+        contexts = None
+        with contextlib.suppress(OSError):
+            with open(os.path.join(self.root, "etc/selinux/config")) as f:
+                m = re.search(r"^SELINUXTYPE=(\S+)", f.read(), re.M)
+            contexts = "/etc/selinux/%s/contexts/files/file_contexts" % m.group(1) if m else None
+        if not contexts or not os.path.exists(self.root + contexts):
+            self.log("no selinux policy in the installed system, nothing to label")
+            return
+        self.progress(0.85, "setting selinux labels")
+        status = self.in_target(["setfiles", "-F", "-e", "/proc", "-e", "/sys", "-e", "/dev", "-e", "/run", "-e", "/tmp",
+                                 contexts, "/", "/boot", "/home"], check=False)
+        self.contexts = contexts
+        if status != 0:
+            self.write(".autorelabel", "")
+            self.warnings.append("Selinux labels will be set on the first start, which takes a few minutes and restarts once.")
+
+    def step_finish(self):
+        missing = self.fw_missing if self.answers["firmware_source"] != "none" else list(FW_PARTS)
+        self.warnings += without_firmware_warnings(missing)
+        if missing:
+            self.warnings.append("Firmware can be added later: quartz-install firmware install --source <bundle or stock disk>.")
+        if self.dry_run:
+            return self.progress(1, "dry run finished")
+        self.progress(0.2, "writing everything to the disk")
+        if self.log_file:
+            with contextlib.suppress(OSError):
+                self.log_file.flush()
+                shutil.copyfile(self.log_file.name, os.path.join(self.root, "var/log/quartz-install.log"))
+                # it arrives after everything else was labelled
+                if getattr(self, "contexts", None):
+                    self.in_target(["setfiles", "-F", self.contexts, "/var/log/quartz-install.log"], check=False)
+        self.cmd(["sync"])
+        self.mounts.close()
+        self.mounts = Mounts(self.log)
+        shutil.rmtree(self.staging, ignore_errors=True)
+        self.progress(1, "finished")
+
+RESTORE_STEPS = [
+    ("check", "Checking", 1),
+    ("verify-backup", "Checking the backup", 25),
+    ("partition-table", "Writing the partition table", 2),
+    ("partitions", "Writing the partitions", 45),
+    ("verify", "Checking the disk", 25),
+    ("finish", "Finishing", 2),
+]
+
+
+class Restorer(Job):
+    steps = RESTORE_STEPS
+
+    def __init__(self, backup_id, disk, target, confirm):
+        super().__init__()
+        self.backup_id = backup_id
+        self.disk_arg = disk
+        self.target_arg = target
+        self.confirm = confirm
+
+    def by_bytes(self, total, message):
+        done = [0]
+
+        def count(n):
+            done[0] += n
+            self.progress(done[0] / (total or 1), "%s, %d of %d MiB" % (message, done[0] // MIB, total // MIB))
+        return count
+
+    def step_check(self):
+        if not self.confirm:
+            raise Refused("not-confirmed", "restore erases the disk. pass --confirm")
+        store = open_store()
+        self.dir = backup_dir(store, self.backup_id) if store else None
+        try:
+            self.manifest = load_manifest(self.dir)
+        except (OSError, ValueError, TypeError):
+            raise Refused("backup-not-found", "no backup %s on this stick" % self.backup_id)
+        node = self.usable_disk()
+        if int(node.get("size") or 0) != self.manifest["source_disk_bytes"]:
+            raise Refused("disk-size-differs", "the backup is of a %d byte disk and %s has %d. the partition table can't be "
+                          "put back as it was. gpt.sfdisk in the backup has it in text form for doing it by hand" % (
+                              self.manifest["source_disk_bytes"], self.device, int(node.get("size") or 0)))
+        self.total = backup_payload_bytes(self.manifest)
+        self.progress(1, "backup %s, %s level, for %s" % (self.manifest["id"], self.manifest["level"], self.device))
+
+    def step_verify_backup(self):
+        errors = verify_backup(self.dir, self.manifest, self.by_bytes(self.total, "checking the backup"))
+        if errors:
+            raise Failed("backup-corrupt", "the backup is damaged, nothing on the disk was changed: " + "; ".join(errors[:3]))
+
+    def step_partition_table(self):
+        self.disk_changed = True
+        with open(self.device, "r+b") as disk:
+            for table in self.manifest["tables"].values():
+                with open(os.path.join(self.dir, table["file"]), "rb") as f:
+                    disk.seek(table["offset"])
+                    disk.write(f.read())
+            disk.flush()
+            os.fsync(disk.fileno())
+        self.cmd(["partx", "-u", self.device], check=False)
+        self.cmd(["udevadm", "settle"], check=False)
+        self.progress(1, "partition table written")
+
+    def step_partitions(self):
+        ss = self.manifest["sector_size"]
+        count = self.by_bytes(self.total, "writing")
+        with open(self.device, "r+b") as disk:
+            for p in self.manifest["partitions"]:
+                disk.seek(p["first_lba"] * ss)
+                if p["included"]:
+                    expand_stream(os.path.join(self.dir, p["file"]), disk.write, count)
+                else:
+                    # not in the backup. clear the start so what the install
+                    # left there isn't taken for a filesystem.
+                    disk.write(bytes(min(16 * MIB, p["size_bytes"])))
+                    self.log("%s isn't in the backup, its first 16 MiB were cleared" % p["name"])
+            disk.flush()
+            os.fsync(disk.fileno())
+
+    def step_verify(self):
+        ss = self.manifest["sector_size"]
+        count = self.by_bytes(self.total, "checking")
+        bad = []
+        with contextlib.suppress(OSError):
+            with open("/proc/sys/vm/drop_caches", "w") as f:
+                f.write("1\n")
+        with open(self.device, "rb") as disk:
+            for table in self.manifest["tables"].values():
+                disk.seek(table["offset"])
+                if hashlib.sha256(disk.read(table["bytes"])).hexdigest() != table["sha256"]:
+                    bad.append(table["file"])
+            for p in self.manifest["partitions"]:
+                if not p["included"]:
+                    continue
+                h = hashlib.sha256()
+                disk.seek(p["first_lba"] * ss)
+                left = p["size_bytes"]
+                while left:
+                    chunk = disk.read(min(4 * MIB, left))
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    left -= len(chunk)
+                    count(len(chunk))
+                if h.hexdigest() != p["sha256"]:
+                    bad.append(p["name"])
+        if bad:
+            raise Failed("step-failed", "verify: these don't read back as they are in the backup: " + " ".join(bad))
+
+    def step_finish(self):
+        self.cmd(["sync"])
+        missing = self.manifest["not_included"]
+        self.done_extra["complete"] = missing == ["userdata"]
+        self.done_extra["not_restored"] = missing
+        if "super" in missing:
+            self.warnings.append("The stock OS (the super partition) is not in a required-level backup, so the laptop will "
+                                 "not start the stock system yet. Write super from a full image of this disk, or use HP's recovery "
+                                 "drive for this model.")
+        self.warnings.append("User data was not restored. The stock system starts as after a factory reset, and may ask for one.")
+        self.warnings.append("The boot partitions now hold the stock images again. Linux is gone from this disk.")
+        self.progress(1, "finished")
+
+
+class Verifier(Job):
+    steps = [("verify-backup", "Checking the backup", 100)]
+
+    def __init__(self, backup_id):
+        super().__init__()
+        self.backup_id = backup_id
+
+    def step_verify_backup(self):
+        store = open_store(write=True) or open_store()
+        directory = backup_dir(store, self.backup_id) if store else None
+        try:
+            manifest = load_manifest(directory)
+        except (OSError, ValueError, TypeError):
+            raise Refused("backup-not-found", "no backup %s on this stick" % self.backup_id)
+        total = backup_payload_bytes(manifest)
+        done = [0]
+
+        def count(n):
+            done[0] += n
+            self.progress(done[0] / (total or 1), "checking, %d of %d MiB" % (done[0] // MIB, total // MIB))
+
+        errors = verify_backup(directory, manifest, count)
+        # keep the stick's own record in step with what was just found
+        with contextlib.suppress(OSError):
+            manifest["verified"] = not errors
+            manifest["verified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            save_manifest(directory, manifest)
+            settle_store(store)
+        if errors:
+            raise Failed("backup-corrupt", "; ".join(errors))
+        self.done_extra = {"ok": True, "id": manifest["id"]}
+
+
+def private_mounts():
+    """systemd gives some of its services their own copy of the mount table.
+    a filesystem mounted here would show up in those copies and stay mounted
+    there after it's unmounted here, which keeps the disk busy. so a job that
+    mounts things first moves into a mount namespace of its own."""
+    if os.geteuid() != 0 or os.environ.get("QUARTZ_INSTALL_PRIVATE") or not shutil.which("unshare"):
+        return
+    os.environ["QUARTZ_INSTALL_PRIVATE"] = "1"
+    sys.stdout.flush()
+    os.execvp("unshare", ["unshare", "--mount", "--propagation", "private", sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:])
+
+
+def with_signals(job):
+    def stop(signum, frame):
+        raise Cancelled()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    return job.run()
+
+
+def cmd_backups(args):
+    print(json.dumps(store_info()[1], indent=1))
+    return 0
+
+
+def cmd_restore(args):
+    private_mounts()
+    return with_signals(Restorer(args.backup, args.disk, args.target, args.confirm))
+
+
+def cmd_verify(args):
+    job = Verifier(args.backup)
+    status = with_signals(job)
+    return status
+
+
+def dry_delay():
+    try:
+        return float(os.environ.get("QUARTZ_INSTALL_DRY_RUN_DELAY", "0.5"))
+    except ValueError:
+        return 0.5
+
+
+# commands
+
+def cmd_probe(args):
+    print(json.dumps(probe(), indent=1))
+    return 0
+
+
+def cmd_lists(args):
+    print(json.dumps(sorted(get_lists()[args.which])))
+    return 0
+
+
+def cmd_make_lists(args):
+    with open(args.locales) as f:
+        locales = sorted(set(f.read().split()) | {"C.UTF-8"})
+    print(json.dumps({"timezones": system_timezones(args.root), "locales": locales, "keymaps": system_keymaps(args.root)}))
+    return 0
+
+
+def cmd_validate(args):
+    answers, problem = load_answers(args.answers)
+    if problem:
+        errors = [{"field": "", "message": problem}]
+    else:
+        errors = validate(answers, disk_list(), get_lists(), check_disk=not args.target, passphrase=read_passphrase(answers))
+    print(json.dumps({"ok": not errors, "errors": errors}))
+    return 0 if not errors else 1
+
+
+def cmd_run(args):
+    if not args.dry_run:
+        private_mounts()
+    answers, problem = load_answers(args.answers)
+    installer = Installer(answers, args.target, args.dry_run, read_passphrase(answers))
+    if problem:
+        installer.emit({"type": "error", "id": "invalid-answers", "message": problem, "disk_changed": False})
+        return 2
+
+    return with_signals(installer)
+
+
+def cmd_firmware(args):
+    if os.geteuid() != 0:
+        print("this has to run as root", file=sys.stderr)
+        return 2
+    source = source_from_id(args.source)
+    if source is None:
+        print("unknown source %s. use stock:<disk>, installed:<disk>, bundle:<file> or dir:<root>" % args.source, file=sys.stderr)
+        return 2
+    os.makedirs(RUN_DIR, exist_ok=True)
+    staging = tempfile.mkdtemp(dir=RUN_DIR, prefix="firmware-")
+    try:
+        missing, count = harvest(source, staging, print)
+        if not count:
+            print("no firmware found in " + source.description, file=sys.stderr)
+            return 1
+        if args.action == "bundle":
+            write_bundle(staging, args.output)
+            print("bundle written to " + args.output)
+        else:
+            install_firmware(staging, args.root, print)
+            make_wifi_board(args.root, print)
+            if args.root == "/" and shutil.which("restorecon"):
+                run_quiet(["restorecon", "-R", "/usr/lib/firmware/" + FW_SUBDIR, "/usr/lib/firmware/updates"])
+            print("restart the laptop to load it")
+        for line in without_firmware_warnings(missing):
+            print(line)
+        return 0
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="quartz-install")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("probe").set_defaults(func=cmd_probe)
+    p = sub.add_parser("lists")
+    p.add_argument("which", choices=["timezones", "locales", "keymaps"])
+    p.set_defaults(func=cmd_lists)
+    p = sub.add_parser("validate")
+    p.add_argument("--answers", required=True)
+    p.add_argument("--target")
+    p.set_defaults(func=cmd_validate)
+    p = sub.add_parser("run")
+    p.add_argument("--answers", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--target")
+    p.set_defaults(func=cmd_run)
+    sub.add_parser("backups").set_defaults(func=cmd_backups)
+    p = sub.add_parser("restore")
+    p.add_argument("--backup", required=True)
+    p.add_argument("--disk", required=True)
+    p.add_argument("--confirm", action="store_true")
+    p.add_argument("--target")
+    p.set_defaults(func=cmd_restore)
+    p = sub.add_parser("verify")
+    p.add_argument("--backup", required=True)
+    p.set_defaults(func=cmd_verify)
+    p = sub.add_parser("firmware")
+    fsub = p.add_subparsers(dest="action", required=True)
+    b = fsub.add_parser("bundle")
+    b.add_argument("--source", required=True)
+    b.add_argument("--output", required=True)
+    i = fsub.add_parser("install")
+    i.add_argument("--source", required=True)
+    i.add_argument("--root", default="/")
+    p.set_defaults(func=cmd_firmware)
+    # used by the image build to record what the system image offers
+    p = sub.add_parser("make-lists")
+    p.add_argument("--root", required=True)
+    p.add_argument("--locales", required=True)
+    p.set_defaults(func=cmd_make_lists)
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

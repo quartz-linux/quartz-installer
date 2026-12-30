@@ -1,0 +1,7 @@
+# build environment for the install media. it's an x86 container that installs
+# aarch64 root filesystems with dnf, running the package scripts through
+# qemu-user, so the workstation needs no arm64 container image and no system
+# wide binfmt setup.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install qemu-user-static-aarch64 squashfs-tools e2fsprogs dosfstools mtools \
+        util-linux cpio zstd xz erofs-utils findutils python3 && dnf clean all

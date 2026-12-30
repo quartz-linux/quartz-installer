@@ -1,0 +1,5 @@
+# the display driver replaces the firmware's framebuffer a few seconds into
+# boot, and the console on the new one starts over with the kernel's small
+# font: 360 columns on this panel. nothing re-applies /etc/vconsole.conf at
+# that point by itself, so do it when a framebuffer appears.
+ACTION=="add", SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", RUN+="/usr/lib/systemd/systemd-vconsole-setup"

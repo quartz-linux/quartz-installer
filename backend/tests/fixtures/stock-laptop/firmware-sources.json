@@ -1,0 +1,8 @@
+[
+ {
+  "id": "stock:/dev/nvme0n1",
+  "description": "stock system on /dev/nvme0n1",
+  "complete": true,
+  "missing": []
+ }
+]

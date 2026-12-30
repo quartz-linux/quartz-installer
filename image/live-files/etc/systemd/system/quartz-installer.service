@@ -1,0 +1,20 @@
+# the installer's front end on the laptop's screen, in place of a login prompt
+[Unit]
+Description=Googlebook installer
+After=systemd-user-sessions.service systemd-vconsole-setup.service
+Conflicts=getty@tty1.service
+
+[Service]
+ExecStart=/usr/libexec/quartz-installer/session
+WorkingDirectory=/root
+Environment=HOME=/root TERM=linux
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

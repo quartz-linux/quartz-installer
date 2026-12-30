@@ -1,0 +1,19 @@
+# a console-only fedora with the quartz packages. small, for testing the
+# installer and for people who want to add their own desktop
+@core
+fedora-release
+glibc-all-langpacks
+kbd
+grubby
+grub2-tools-minimal
+dracut-config-rescue
+btrfs-progs
+zram-generator-defaults
+NetworkManager-wifi
+atheros-firmware
+qcom-firmware
+python3
+quartz
+kernel
+kernel-modules
+cryptsetup

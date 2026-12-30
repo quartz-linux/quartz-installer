@@ -1,0 +1,331 @@
+{
+ "blockdevices": [
+  {
+   "name": "nvme0n1",
+   "path": "/dev/nvme0n1",
+   "type": "disk",
+   "size": 512110190592,
+   "start": null,
+   "model": "KINGSTON SNV3S500G",
+   "tran": "nvme",
+   "rm": false,
+   "pttype": "gpt",
+   "fstype": null,
+   "label": null,
+   "partlabel": null,
+   "mountpoints": [
+    null
+   ],
+   "children": [
+    {
+     "name": "nvme0n1p1",
+     "path": "/dev/nvme0n1p1",
+     "type": "part",
+     "size": 4194304,
+     "start": 2048,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vbmeta_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p2",
+     "path": "/dev/nvme0n1p2",
+     "type": "part",
+     "size": 8388608,
+     "start": 10240,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "init_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p3",
+     "path": "/dev/nvme0n1p3",
+     "type": "part",
+     "size": 33554432,
+     "start": 26624,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vendor_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p4",
+     "path": "/dev/nvme0n1p4",
+     "type": "part",
+     "size": 67108864,
+     "start": 92160,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p5",
+     "path": "/dev/nvme0n1p5",
+     "type": "part",
+     "size": 8388608,
+     "start": 223232,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "dtbo_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p6",
+     "path": "/dev/nvme0n1p6",
+     "type": "part",
+     "size": 4194304,
+     "start": 239616,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "misc",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p7",
+     "path": "/dev/nvme0n1p7",
+     "type": "part",
+     "size": 2147483648,
+     "start": 247808,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "ext4",
+     "label": "boot",
+     "partlabel": "boot",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "nvme0n1p8",
+     "path": "/dev/nvme0n1p8",
+     "type": "part",
+     "size": 509607936000,
+     "start": 4442112,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "btrfs",
+     "label": "fedora",
+     "partlabel": "root",
+     "mountpoints": [
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "sda",
+   "path": "/dev/sda",
+   "type": "disk",
+   "size": 32245809152,
+   "start": null,
+   "model": "Ultra Fit",
+   "tran": "usb",
+   "rm": true,
+   "pttype": "gpt",
+   "fstype": null,
+   "label": null,
+   "partlabel": null,
+   "mountpoints": [
+    null
+   ],
+   "children": [
+    {
+     "name": "sda1",
+     "path": "/dev/sda1",
+     "type": "part",
+     "size": 4194304,
+     "start": 2048,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vbmeta_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda2",
+     "path": "/dev/sda2",
+     "type": "part",
+     "size": 8388608,
+     "start": 10240,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "init_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda3",
+     "path": "/dev/sda3",
+     "type": "part",
+     "size": 33554432,
+     "start": 26624,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "vendor_boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda4",
+     "path": "/dev/sda4",
+     "type": "part",
+     "size": 67108864,
+     "start": 92160,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "boot_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda5",
+     "path": "/dev/sda5",
+     "type": "part",
+     "size": 8388608,
+     "start": 223232,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "dtbo_a",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda6",
+     "path": "/dev/sda6",
+     "type": "part",
+     "size": 4194304,
+     "start": 239616,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": null,
+     "label": null,
+     "partlabel": "misc",
+     "mountpoints": [
+      null
+     ]
+    },
+    {
+     "name": "sda7",
+     "path": "/dev/sda7",
+     "type": "part",
+     "size": 2684354560,
+     "start": 247808,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "ext4",
+     "label": "gb-install",
+     "partlabel": "gb-install",
+     "mountpoints": [
+      "/run/quartz-install/media"
+     ]
+    },
+    {
+     "name": "sda8",
+     "path": "/dev/sda8",
+     "type": "part",
+     "size": 67108864,
+     "start": 5490688,
+     "model": null,
+     "tran": null,
+     "rm": false,
+     "pttype": "gpt",
+     "fstype": "ext4",
+     "label": "gb-store",
+     "partlabel": "gb-store",
+     "mountpoints": [
+      null
+     ]
+    }
+   ]
+  },
+  {
+   "name": "zram0",
+   "path": "/dev/zram0",
+   "type": "disk",
+   "size": 8589934592,
+   "start": null,
+   "model": null,
+   "tran": null,
+   "rm": false,
+   "pttype": null,
+   "fstype": "swap",
+   "label": "zram0",
+   "partlabel": null,
+   "mountpoints": [
+    "[SWAP]"
+   ]
+  }
+ ]
+}

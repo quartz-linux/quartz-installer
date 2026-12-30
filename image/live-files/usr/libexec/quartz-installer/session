@@ -1,0 +1,16 @@
+#!/bin/sh
+# runs the front end on the laptop's screen. when it ends without restarting
+# or powering off (its "Shell" choice, ctrl+c, an error, or it isn't on this
+# image) a root shell takes its place, and leaving the shell starts the front
+# end again. the front end exits with success for "Shell", so its status
+# can't be what decides this.
+# the front end may start before or after the display driver takes over the
+# screen, so set the font from /etc/vconsole.conf here as well as from udev.
+/usr/lib/systemd/systemd-vconsole-setup 2> /dev/null
+if [ -x /usr/bin/quartz-install-tui ]; then
+    /usr/bin/quartz-install-tui || echo "the installer stopped with status $?"
+else
+    echo "no front end on this image. the backend is quartz-install (probe, validate, run)."
+fi
+echo "root shell. 'exit' starts the installer again, 'reboot' restarts, 'poweroff' switches off."
+exec /bin/bash -l

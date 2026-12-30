@@ -1,0 +1,16 @@
+[
+ {
+  "id": "installed:/dev/nvme0n1",
+  "description": "current install on /dev/nvme0n1",
+  "complete": false,
+  "missing": [
+   "video"
+  ]
+ },
+ {
+  "id": "bundle:/run/quartz-install/store/backups/20261231-101500-full/quartz-firmware.tar",
+  "description": "firmware bundle quartz-firmware.tar",
+  "complete": true,
+  "missing": []
+ }
+]
